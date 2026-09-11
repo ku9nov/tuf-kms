@@ -1,0 +1,415 @@
+package cli
+
+import (
+	"fmt"
+	"io"
+	"os"
+	"path/filepath"
+	"sort"
+
+	"github.com/ku9nov/tuf-kms/internal/canonical"
+	"github.com/ku9nov/tuf-kms/internal/config"
+	"github.com/ku9nov/tuf-kms/internal/keys"
+	"github.com/ku9nov/tuf-kms/internal/keystore"
+	"github.com/ku9nov/tuf-kms/internal/metadata"
+	"github.com/ku9nov/tuf-kms/internal/trust"
+	"github.com/spf13/cobra"
+)
+
+func rotateCmd() *cobra.Command {
+	cmd := &cobra.Command{Use: "rotate", Short: "Rotate keys and build the metadata to submit"}
+	cmd.AddCommand(rotateRootCmd(), rotateRoleCmd(), rotateDelegatedCmd())
+	return cmd
+}
+
+type rotateFlags struct {
+	keyCount       int
+	threshold      int
+	expirationDays int
+	trustDir       string
+}
+
+func (f *rotateFlags) bind(cmd *cobra.Command, defaultExpiration int) {
+	fl := cmd.Flags()
+	fl.IntVar(&f.keyCount, "keys", 0, "number of new keys (default: as many as the role has now)")
+	fl.IntVar(&f.threshold, "threshold", 0, "new threshold (default: the role's current threshold)")
+	fl.IntVar(&f.expirationDays, "expires", defaultExpiration, "root expiration in days, counted from now")
+	fl.StringVar(&f.trustDir, "trust-dir", "", "use metadata from this directory instead of fetching")
+}
+
+func rotateRootCmd() *cobra.Command {
+	var f rotateFlags
+
+	cmd := &cobra.Command{
+		Use:   "root",
+		Short: "Rotate the root keys",
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runRotate(cmd, keystore.RoleRoot, &f)
+		},
+	}
+	f.bind(cmd, 364)
+	return cmd
+}
+
+func rotateRoleCmd() *cobra.Command {
+	var f rotateFlags
+
+	cmd := &cobra.Command{
+		Use:       "role <timestamp|snapshot|targets>",
+		Short:     "Rotate the keys of one online role",
+		Args:      cobra.ExactArgs(1),
+		ValidArgs: []string{keystore.RoleTimestamp, keystore.RoleSnapshot, keystore.RoleTargets},
+		RunE: func(cmd *cobra.Command, args []string) error {
+			role := args[0]
+			switch role {
+			case keystore.RoleTimestamp, keystore.RoleSnapshot, keystore.RoleTargets:
+			default:
+				return fmt.Errorf("role must be timestamp, snapshot or targets, got %q", role)
+			}
+			return runRotate(cmd, role, &f)
+		},
+	}
+	f.bind(cmd, 364)
+	return cmd
+}
+
+func runRotate(cmd *cobra.Command, role string, f *rotateFlags) error {
+	cfg, err := config.Load(flagDir)
+	if err != nil {
+		return err
+	}
+	store, err := keystore.Load(cfg.Dir)
+	if err != nil {
+		return err
+	}
+	snap, err := currentMetadata(cfg, f.trustDir)
+	if err != nil {
+		return err
+	}
+
+	out := cmd.OutOrStdout()
+	current, err := currentRoleShape(snap, role)
+	if err != nil {
+		return err
+	}
+
+	keyCount, threshold := f.keyCount, f.threshold
+	if keyCount == 0 {
+		keyCount = current.keyCount
+	}
+	if threshold == 0 {
+		threshold = current.threshold
+	}
+	if err := metadata.CheckThreshold(role, threshold, keyCount); err != nil {
+		return err
+	}
+	// Checked before any key is generated, so a rejected run leaves no files.
+	if err := metadata.CheckExpiration("root", f.expirationDays); err != nil {
+		return err
+	}
+
+	// Whatever role is being rotated, the document is root metadata, so it is
+	// the root role's threshold that decides how many signatures are needed.
+	rootShape, err := currentRoleShape(snap, keystore.RoleRoot)
+	if err != nil {
+		return err
+	}
+	rootSigners := store.Active(keystore.RoleRoot)
+	if len(rootSigners) == 0 {
+		return fmt.Errorf("no active root keys in the keystore: root metadata cannot be signed")
+	}
+
+	// One prompt covers reading the old root keys and writing any new ones.
+	pass, err := rootPassphrase("Passphrase for the root keys", role == keystore.RoleRoot)
+	if err != nil {
+		return err
+	}
+
+	// Load the signers before generating anything: this proves the passphrase is
+	// right, so a typo cannot leave newly generated key files behind.
+	signers, err := loadRootSigners(store, rootSigners, pass, rootShape.threshold)
+	if err != nil {
+		return err
+	}
+
+	for _, e := range store.DropPending(role, "") {
+		fmt.Fprintf(out, "Discarding key %s from an earlier, unfinished rotation\n", short(e.KeyID))
+		if e.File != "" {
+			removeQuietly(store.KeyPath(e))
+		}
+	}
+
+	newKeys, err := generateRotationKeys(cfg, store, role, "", keyCount, pass)
+	if err != nil {
+		return err
+	}
+
+	next, err := metadata.BuildRoot(snap.Root, metadata.RootChange{
+		Role:           role,
+		NewKeys:        publicKeysOf(newKeys),
+		Threshold:      threshold,
+		ExpirationDays: f.expirationDays,
+	})
+	if err != nil {
+		return err
+	}
+
+	version, err := canonical.Int(next["signed"].(canonical.Doc), "version")
+	if err != nil {
+		return err
+	}
+
+	// Sign into memory first; out/ is only touched once everything succeeded,
+	// so a failure here cannot destroy the previous rotation's files.
+	// The server stops as soon as the threshold is met, so emitting more
+	// signatures than that only produces confusing 404s at the end.
+	signatures := map[string]canonical.Doc{}
+	for i, k := range signers {
+		sig, err := k.Sign(next["signed"])
+		if err != nil {
+			return err
+		}
+		signatures[fmt.Sprintf("root-old-%d.json", i+1)] = canonical.Doc{"keyid": k.ID, "sig": sig}
+	}
+	if role == keystore.RoleRoot {
+		for i, k := range newKeys[:threshold] {
+			sig, err := k.Sign(next["signed"])
+			if err != nil {
+				return err
+			}
+			signatures[fmt.Sprintf("root-new-%d.json", i+1)] = canonical.Doc{"keyid": k.ID, "sig": sig}
+		}
+	}
+
+	if err := resetOutputs(cfg); err != nil {
+		return err
+	}
+	sigDir := filepath.Join(cfg.OutDir(), "signatures")
+	if err := resetDir(sigDir); err != nil {
+		return err
+	}
+
+	written := make([]string, 0, len(signatures))
+	for _, name := range sortedNames(signatures) {
+		path := filepath.Join(sigDir, name)
+		if err := canonical.WriteFile(path, signatures[name]); err != nil {
+			return err
+		}
+		written = append(written, path)
+	}
+
+	metadataPath := filepath.Join(cfg.OutDir(), "root-metadata.json")
+	if err := canonical.WriteFile(metadataPath, next); err != nil {
+		return err
+	}
+
+	onlineDir := ""
+	if role != keystore.RoleRoot {
+		onlineDir, err = exportRotatedOnlineKeys(cfg, newKeys)
+		if err != nil {
+			return err
+		}
+	}
+	if err := store.Save(); err != nil {
+		return err
+	}
+
+	fmt.Fprintf(out, "Rotating %s: %d key(s), threshold %d\n", role, keyCount, threshold)
+	fmt.Fprintf(out, "Root metadata version %d -> %d, expires in %d days\n", version-1, version, f.expirationDays)
+	fmt.Fprintln(out)
+	fmt.Fprintln(out, "Written:")
+	fmt.Fprintf(out, "  %s\n", metadataPath)
+	for _, p := range written {
+		fmt.Fprintf(out, "  %s\n", p)
+	}
+	if onlineDir != "" {
+		fmt.Fprintf(out, "  %s\n", onlineDir)
+		printOnlineKeyWarning(out, onlineDir)
+	} else {
+		fmt.Fprintln(out)
+	}
+
+	printRootSubmitSteps(out, role, metadataPath, written, onlineDir)
+	fmt.Fprintln(out, "\nThe new keys stay 'pending' until 'tuf-kms fetch' sees them live.")
+	return nil
+}
+
+func printRootSubmitSteps(out io.Writer, role, metadataPath string, signatures []string, onlineDir string) {
+	panel := "Rotate root keys"
+	if role != keystore.RoleRoot {
+		panel = "Rotate role keys"
+	}
+
+	fmt.Fprintln(out, "Next, in the dashboard:")
+	step := 1
+	if onlineDir != "" {
+		fmt.Fprintf(out, "  %d. Copy %s/* into ONLINE_KEY_DIR on the server\n", step, onlineDir)
+		step++
+	}
+	fmt.Fprintf(out, "  %d. TUF -> %s -> Submit metadata -> paste %s\n", step, panel, metadataPath)
+	step++
+	for _, p := range signatures {
+		fmt.Fprintf(out, "  %d. Submit signature -> paste %s\n", step, p)
+		step++
+	}
+	if role != keystore.RoleRoot {
+		// Until the server re-signs with the new key, the metadata it serves no
+		// longer verifies against the new root. The dashboard calls this step
+		// "recommended"; it is not optional.
+		fmt.Fprintf(out, "  %d. REQUIRED: %s -> Update metadata files -> role %q\n", step, panel, role)
+		fmt.Fprintf(out, "     Without it the repository keeps serving %s signed by the old key\n", role)
+		fmt.Fprintf(out, "     and every client fails verification.\n")
+		step++
+	}
+	fmt.Fprintf(out, "  %d. Run 'tuf-kms fetch' once the dashboard reports the update finished\n", step)
+}
+
+type roleShape struct {
+	keyCount  int
+	threshold int
+}
+
+func currentRoleShape(snap *trust.Snapshot, role string) (roleShape, error) {
+	signed, err := canonical.Object(snap.Root, "signed")
+	if err != nil {
+		return roleShape{}, fmt.Errorf("current root: %w", err)
+	}
+	roles, err := canonical.Object(signed, "roles")
+	if err != nil {
+		return roleShape{}, fmt.Errorf("current root: %w", err)
+	}
+	entry, err := canonical.Object(roles, role)
+	if err != nil {
+		return roleShape{}, fmt.Errorf("current root has no role %q: %w", role, err)
+	}
+
+	ids, _ := entry["keyids"].([]any)
+	threshold, err := canonical.Int(entry, "threshold")
+	if err != nil {
+		return roleShape{}, fmt.Errorf("role %s: %w", role, err)
+	}
+	return roleShape{keyCount: len(ids), threshold: int(threshold)}, nil
+}
+
+func currentMetadata(cfg *config.Config, trustDir string) (*trust.Snapshot, error) {
+	if trustDir != "" {
+		return trust.LoadOffline(trustDir)
+	}
+	metadataURL, err := trust.MetadataURL(cfg.MetadataURL, cfg.Admin, cfg.App)
+	if err != nil {
+		return nil, err
+	}
+	return trust.Fetch(cfg.TrustDir(), metadataURL)
+}
+
+func generateRotationKeys(cfg *config.Config, store *keystore.Store, role, delegatedRole string, count int, pass []byte) ([]*keys.Key, error) {
+	out := make([]*keys.Key, 0, count)
+	for i := 0; i < count; i++ {
+		k, err := keys.Generate(cfg.KeyType)
+		if err != nil {
+			return nil, err
+		}
+
+		dir, rel, keyPass := cfg.OnlineKeysDir(), filepath.Join("keys", "online", k.ID), []byte(nil)
+		if role == keystore.RoleRoot {
+			dir, rel, keyPass = cfg.RootKeysDir(), filepath.Join("keys", "root", k.ID), pass
+		}
+		if err := k.Save(filepath.Join(dir, k.ID), keyPass); err != nil {
+			return nil, err
+		}
+
+		store.Add(keystore.Entry{
+			KeyID:         k.ID,
+			Role:          role,
+			DelegatedRole: delegatedRole,
+			KeyType:       k.Type,
+			Scheme:        k.Scheme,
+			Public:        k.Public,
+			File:          rel,
+			Status:        keystore.StatusPending,
+		})
+		out = append(out, k)
+	}
+	return out, nil
+}
+
+func loadRootSigners(store *keystore.Store, entries []keystore.Entry, pass []byte, threshold int) ([]*keys.Key, error) {
+	var usable []keystore.Entry
+	for _, e := range entries {
+		if e.File == "" {
+			fmt.Fprintf(os.Stderr, "warning: no private key for root %s, skipping it\n", short(e.KeyID))
+			continue
+		}
+		usable = append(usable, e)
+	}
+	if len(usable) < threshold {
+		return nil, fmt.Errorf("root threshold is %d but only %d root private key(s) are available locally", threshold, len(usable))
+	}
+
+	out := make([]*keys.Key, 0, threshold)
+	for _, e := range usable[:threshold] {
+		k, err := keys.Load(store.KeyPath(e), pass)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, k)
+	}
+	return out, nil
+}
+
+func sortedNames(m map[string]canonical.Doc) []string {
+	names := make([]string, 0, len(m))
+	for name := range m {
+		names = append(names, name)
+	}
+	sort.Strings(names)
+	return names
+}
+
+func publicKeysOf(ks []*keys.Key) []metadata.PublicKey {
+	return publicKeys(ks)
+}
+
+func exportRotatedOnlineKeys(cfg *config.Config, ks []*keys.Key) (string, error) {
+	dst := filepath.Join(cfg.OutDir(), "online-keys")
+	if err := resetDir(dst); err != nil {
+		return "", err
+	}
+	for _, k := range ks {
+		if err := copyFile(filepath.Join(cfg.OnlineKeysDir(), k.ID), filepath.Join(dst, k.ID)); err != nil {
+			return "", err
+		}
+	}
+	return dst, nil
+}
+
+// A rotation supersedes whatever the previous one left behind: stale files in
+// out/ would otherwise be picked up by 'verify' or pasted into the dashboard.
+func resetOutputs(cfg *config.Config) error {
+	for _, name := range []string{"root-metadata.json", "delegated-rotation-request.json"} {
+		removeQuietly(filepath.Join(cfg.OutDir(), name))
+	}
+	for _, dir := range []string{"signatures", "online-keys"} {
+		if err := os.RemoveAll(filepath.Join(cfg.OutDir(), dir)); err != nil {
+			return fmt.Errorf("clear %s: %w", dir, err)
+		}
+	}
+	return nil
+}
+
+func removeQuietly(path string) {
+	if err := os.Remove(path); err != nil && !os.IsNotExist(err) {
+		fmt.Fprintf(os.Stderr, "warning: could not remove %s: %v\n", path, err)
+	}
+}
+
+// Stale files from a previous run would be pasted into the dashboard by mistake.
+func resetDir(dir string) error {
+	if err := os.RemoveAll(dir); err != nil {
+		return fmt.Errorf("clear %s: %w", dir, err)
+	}
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		return fmt.Errorf("create %s: %w", dir, err)
+	}
+	return nil
+}
