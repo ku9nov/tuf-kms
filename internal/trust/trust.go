@@ -194,7 +194,8 @@ func (s *Snapshot) KeyIDs() []string {
 				if !ok {
 					continue
 				}
-				for _, id := range role["keyids"].([]any) {
+				ids, _ := role["keyids"].([]any)
+				for _, id := range ids {
 					if s, ok := id.(string); ok {
 						seen[s] = true
 					}
@@ -218,6 +219,46 @@ func (s *Snapshot) KeyIDs() []string {
 		out = append(out, id)
 	}
 	sort.Strings(out)
+	return out
+}
+
+// Thresholds is what the repository actually enforces
+func (s *Snapshot) Thresholds() map[string]int {
+	out := map[string]int{}
+
+	if signed, err := canonical.Object(s.Root, "signed"); err == nil {
+		if roles, err := canonical.Object(signed, "roles"); err == nil {
+			for name, v := range roles {
+				role, ok := v.(map[string]any)
+				if !ok {
+					continue
+				}
+				if t, err := canonical.Int(role, "threshold"); err == nil {
+					out[name] = int(t)
+				}
+			}
+		}
+	}
+
+	if signed, err := canonical.Object(s.Targets, "signed"); err == nil {
+		if delegations, ok := signed["delegations"].(map[string]any); ok {
+			roles, _ := delegations["roles"].([]any)
+			for _, r := range roles {
+				role, ok := r.(map[string]any)
+				if !ok {
+					continue
+				}
+				name, _ := role["name"].(string)
+				if name == "" {
+					continue
+				}
+				if t, err := canonical.Int(role, "threshold"); err == nil {
+					out["delegated:"+name] = int(t)
+				}
+			}
+		}
+	}
+
 	return out
 }
 

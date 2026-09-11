@@ -71,9 +71,23 @@ Once the dashboard reports the update finished:
 tuf-kms fetch
 ```
 
-`fetch` re-verifies the repository and promotes the new keys from `pending` to
-`active`. Nothing is promoted until the repository actually serves the new
-keys, so a submission that failed halfway cannot leave the keystore lying.
+`fetch` re-verifies the repository and reconciles the keystore against it: new
+keys go from `pending` to `active`, the keys they replaced become `retired`,
+thresholds are re-read, and anything that still does not line up is reported —
+keys the repository trusts that this keystore has never seen, or active keys it
+no longer trusts. Nothing is promoted until the repository actually serves the
+new keys, so a submission that failed halfway cannot leave the keystore lying.
+
+Once a submission is live, `fetch` names the replaced online keys to delete from
+`ONLINE_KEY_DIR` on the server and clears `out/`, which by then holds a spent
+submission and private keys with no reason to stay on disk.
+
+Retired keys keep their keystore entry as an audit trail, but their private keys
+have no use left:
+
+```
+tuf-kms keys prune
+```
 
 ## Air-gapped root keys
 

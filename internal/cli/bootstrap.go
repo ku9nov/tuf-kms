@@ -123,11 +123,11 @@ func runBootstrapGenerate(cmd *cobra.Command, f *bootstrapFlags) error {
 
 	store := keystore.New(cfg.Dir)
 	store.Thresholds = map[string]int{
-		keystore.RoleRoot:      f.rootThreshold,
-		keystore.RoleTargets:   f.targetsThreshold,
-		keystore.RoleSnapshot:  f.snapshotThreshold,
-		keystore.RoleTimestamp: f.timestampThreshold,
-		f.roleName:             f.delegationThreshold,
+		keystore.RoleRoot:                         f.rootThreshold,
+		keystore.RoleTargets:                      f.targetsThreshold,
+		keystore.RoleSnapshot:                     f.snapshotThreshold,
+		keystore.RoleTimestamp:                    f.timestampThreshold,
+		keystore.RoleDelegated + ":" + f.roleName: f.delegationThreshold,
 	}
 
 	gen := &generator{cfg: cfg, store: store, passphrase: pass}

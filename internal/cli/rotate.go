@@ -76,6 +76,23 @@ func (f *rotateFlags) resolveRootExpires(cmd *cobra.Command, role string, snap *
 	return metadata.RemainingDays(expires, time.Time{}), nil
 }
 
+// A lower threshold means fewer keys have to agree, which is the one parameter
+// change that weakens the role while looking like any other number.
+func announceThreshold(out io.Writer, role string, current, next, keyCount int, assumeYes bool) error {
+	fmt.Fprintf(out, "Rotating %s: %d key(s), threshold %d", role, keyCount, next)
+	if next != current {
+		fmt.Fprintf(out, " (was %d)", current)
+	}
+	fmt.Fprintln(out)
+
+	if next >= current {
+		return nil
+	}
+	return confirm(fmt.Sprintf(
+		"This lowers the %s threshold from %d to %d, so fewer keys have to agree. Continue?",
+		role, current, next), assumeYes)
+}
+
 // Shortening root's lifetime is the one mistake this tool cannot walk back: the
 // only way to undo it is another root signing ceremony.
 func announceRootExpiry(out io.Writer, snap *trust.Snapshot, days int, assumeYes bool) error {
@@ -166,6 +183,9 @@ func runRotate(cmd *cobra.Command, role string, f *rotateFlags) error {
 	if err := metadata.CheckThreshold(role, threshold, keyCount); err != nil {
 		return err
 	}
+	if err := announceThreshold(out, role, current.threshold, threshold, keyCount, f.assumeYes); err != nil {
+		return err
+	}
 	expirationDays, err := f.resolveRootExpires(cmd, role, snap)
 	if err != nil {
 		return err
@@ -190,7 +210,7 @@ func runRotate(cmd *cobra.Command, role string, f *rotateFlags) error {
 	}
 
 	// One prompt covers reading the old root keys and writing any new ones.
-	pass, err := rootPassphrase("Passphrase for the root keys", role == keystore.RoleRoot)
+	pass, err := rootPassphrase("Existing passphrase for the root keys", false)
 	if err != nil {
 		return err
 	}
@@ -284,7 +304,6 @@ func runRotate(cmd *cobra.Command, role string, f *rotateFlags) error {
 		return err
 	}
 
-	fmt.Fprintf(out, "Rotating %s: %d key(s), threshold %d\n", role, keyCount, threshold)
 	fmt.Fprintf(out, "Root metadata version %d -> %d, expires in %d days\n", version-1, version, expirationDays)
 	fmt.Fprintln(out)
 	fmt.Fprintln(out, "Written:")
@@ -456,7 +475,7 @@ func exportRotatedOnlineKeys(cfg *config.Config, ks []*keys.Key) (string, error)
 // A rotation supersedes whatever the previous one left behind: stale files in
 // out/ would otherwise be picked up by 'verify' or pasted into the dashboard.
 func resetOutputs(cfg *config.Config) error {
-	for _, name := range []string{"root-metadata.json", "delegated-rotation-request.json"} {
+	for _, name := range []string{"root-metadata.json", "delegated-rotation-request.json", "bootstrap-payload.json"} {
 		removeQuietly(filepath.Join(cfg.OutDir(), name))
 	}
 	for _, dir := range []string{"signatures", "online-keys"} {

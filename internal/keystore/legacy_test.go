@@ -48,7 +48,7 @@ func TestParseLegacyReadsEveryRole(t *testing.T) {
 		t.Fatalf("algorithm %q", got.Algorithm)
 	}
 
-	want := map[string]int{RoleRoot: 2, RoleTimestamp: 1, RoleSnapshot: 1, RoleTargets: 1, "default": 1}
+	want := map[string]int{RoleRoot: 2, RoleTimestamp: 1, RoleSnapshot: 1, RoleTargets: 1, RoleDelegated + ":default": 1}
 	for role, n := range want {
 		if got.Thresholds[role] != n {
 			t.Fatalf("threshold for %s is %d, want %d", role, got.Thresholds[role], n)

@@ -67,9 +67,11 @@ func TestBootstrapRootSignaturesVerify(t *testing.T) {
 	}
 }
 
-// The Python generator puts delegation keys into root.signed.keys; the server
-// expects that layout, so we keep it.
-func TestBootstrapPutsAllKeysIntoRoot(t *testing.T) {
+// The Python generator also put the delegation's keys into root.signed.keys.
+// The server reads delegations from the payload's settings instead, so those
+// keys only ever sat in root unreferenced, and nothing could remove them later:
+// a delegated rotation rewrites targets and never touches root.
+func TestBootstrapPutsOnlyTopLevelKeysIntoRoot(t *testing.T) {
 	in, _ := validInput(t)
 
 	root, err := BuildBootstrapRoot(in)
@@ -77,8 +79,14 @@ func TestBootstrapPutsAllKeysIntoRoot(t *testing.T) {
 		t.Fatal(err)
 	}
 	signed := root["signed"].(canonical.Doc)
-	if got := len(signed["keys"].(canonical.Doc)); got != 6 {
-		t.Fatalf("root holds %d keys, want 6 (2 root + timestamp + snapshot + targets + delegation)", got)
+	keyDocs := signed["keys"].(canonical.Doc)
+	if got := len(keyDocs); got != 5 {
+		t.Fatalf("root holds %d keys, want 5 (2 root + timestamp + snapshot + targets)", got)
+	}
+	for _, k := range in.Delegation.Keys {
+		if _, ok := keyDocs[k.ID]; ok {
+			t.Fatalf("delegation key %s must not be in root.signed.keys", k.ID)
+		}
 	}
 
 	roles := signed["roles"].(canonical.Doc)

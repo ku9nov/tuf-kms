@@ -130,7 +130,7 @@ func ParseLegacy(path string) (*LegacyImport, error) {
 		}
 	}
 	if f.DelegationRole != nil && f.DelegationRole.Name != "" && f.DelegationRole.Threshold != nil {
-		out.Thresholds[f.DelegationRole.Name] = *f.DelegationRole.Threshold
+		out.Thresholds[RoleDelegated+":"+f.DelegationRole.Name] = *f.DelegationRole.Threshold
 	}
 
 	return out, nil

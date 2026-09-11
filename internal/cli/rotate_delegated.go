@@ -19,6 +19,7 @@ func rotateDelegatedCmd() *cobra.Command {
 		keyCount  int
 		threshold int
 		trustDir  string
+		assumeYes bool
 	)
 
 	cmd := &cobra.Command{
@@ -30,7 +31,7 @@ func rotateDelegatedCmd() *cobra.Command {
 			"survive until the next artifact is published.",
 		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runRotateDelegated(cmd, args[0], keyCount, threshold, trustDir)
+			return runRotateDelegated(cmd, args[0], keyCount, threshold, trustDir, assumeYes)
 		},
 	}
 
@@ -38,10 +39,11 @@ func rotateDelegatedCmd() *cobra.Command {
 	fl.IntVar(&keyCount, "keys", 0, "number of new keys (default: as many as the role has now)")
 	fl.IntVar(&threshold, "threshold", 0, "new threshold (default: the role's current threshold)")
 	fl.StringVar(&trustDir, "trust-dir", "", "use metadata from this directory instead of fetching")
+	fl.BoolVar(&assumeYes, "yes", false, "do not ask for confirmation")
 	return cmd
 }
 
-func runRotateDelegated(cmd *cobra.Command, role string, keyCount, threshold int, trustDir string) error {
+func runRotateDelegated(cmd *cobra.Command, role string, keyCount, threshold int, trustDir string, assumeYes bool) error {
 	cfg, err := config.Load(flagDir)
 	if err != nil {
 		return err
@@ -72,6 +74,9 @@ func runRotateDelegated(cmd *cobra.Command, role string, keyCount, threshold int
 		threshold = shape.threshold
 	}
 	if err := metadata.CheckThreshold(role, threshold, keyCount); err != nil {
+		return err
+	}
+	if err := announceThreshold(out, role, shape.threshold, threshold, keyCount, assumeYes); err != nil {
 		return err
 	}
 
@@ -191,7 +196,6 @@ func runRotateDelegated(cmd *cobra.Command, role string, keyCount, threshold int
 	targetsVersion, _ := canonical.Int(newTargets["signed"].(canonical.Doc), "version")
 	delegatedVersion, _ := canonical.Int(newDelegated["signed"].(canonical.Doc), "version")
 
-	fmt.Fprintf(out, "Rotating delegated role %q: %d key(s), threshold %d\n", role, keyCount, threshold)
 	fmt.Fprintf(out, "targets version %d -> %d (expires in %d days)\n", targetsVersion-1, targetsVersion, targetsExpires)
 	fmt.Fprintf(out, "%s version %d -> %d (expires in %d days)\n", role, delegatedVersion-1, delegatedVersion, delegatedExpires)
 	fmt.Fprintln(out)

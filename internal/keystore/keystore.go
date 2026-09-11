@@ -165,6 +165,43 @@ func (s *Store) Promote(keyIDs []string) {
 	}
 }
 
+// SyncThresholds replaces the recorded thresholds with what the repository
+// enforces and reports what changed.
+func (s *Store) SyncThresholds(live map[string]int) map[string][2]int {
+	changed := map[string][2]int{}
+	for group, want := range live {
+		if have, ok := s.Thresholds[group]; !ok || have != want {
+			changed[group] = [2]int{have, want}
+		}
+	}
+	for group, have := range s.Thresholds {
+		if _, ok := live[group]; !ok {
+			changed[group] = [2]int{have, 0}
+		}
+	}
+
+	s.Thresholds = map[string]int{}
+	for group, want := range live {
+		s.Thresholds[group] = want
+	}
+	return changed
+}
+
+// Forget drops the private key file reference of one entry, keeping the entry
+// itself: which key signed what, and when, stays on the record.
+func (s *Store) Forget(keyID string) (string, bool) {
+	for i := range s.Keys {
+		e := &s.Keys[i]
+		if e.KeyID != keyID || e.File == "" {
+			continue
+		}
+		path := s.KeyPath(*e)
+		e.File = ""
+		return path, true
+	}
+	return "", false
+}
+
 func (s *Store) Sorted() []Entry {
 	out := append([]Entry(nil), s.Keys...)
 	rank := map[string]int{RoleRoot: 0, RoleTargets: 1, RoleSnapshot: 2, RoleTimestamp: 3, RoleDelegated: 4}

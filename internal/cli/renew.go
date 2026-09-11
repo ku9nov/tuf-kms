@@ -135,7 +135,7 @@ func runRenewRoot(cmd *cobra.Command, expirationDays int, trustDir string, assum
 	}
 	fmt.Fprintln(out)
 	fmt.Fprintln(out, "Next, in the dashboard:")
-	fmt.Fprintf(out, "  1. TUF -> Rotate root keys -> Submit metadata -> paste %s\n", metadataPath)
+	fmt.Fprintf(out, "  1. TUF -> Renew root -> Submit metadata -> paste %s\n", metadataPath)
 	step := 2
 	for _, p := range written {
 		fmt.Fprintf(out, "  %d. Submit signature -> paste %s\n", step, p)

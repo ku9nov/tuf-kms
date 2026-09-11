@@ -1,6 +1,7 @@
 package keystore
 
 import (
+	"path/filepath"
 	"testing"
 	"time"
 )
@@ -120,5 +121,53 @@ func TestActiveFiltersByRoleAndStatus(t *testing.T) {
 	}
 	if got := len(s.Pending(RoleRoot)); got != 1 {
 		t.Fatalf("pending root keys: %d, want 1", got)
+	}
+}
+
+func TestSyncThresholdsReplacesTheWholeMap(t *testing.T) {
+	s := New(t.TempDir())
+	s.Thresholds = map[string]int{"root": 4, "timestamp": 2, "superRole": 2}
+
+	changed := s.SyncThresholds(map[string]int{"root": 4, "timestamp": 1, "delegated:superRole": 2})
+
+	if got, want := s.Thresholds["timestamp"], 1; got != want {
+		t.Fatalf("timestamp threshold is %d, want the live %d", got, want)
+	}
+	if _, ok := s.Thresholds["superRole"]; ok {
+		t.Fatal("a delegated role recorded under its bare name must not survive")
+	}
+	if got := s.Thresholds["delegated:superRole"]; got != 2 {
+		t.Fatalf("delegated threshold is %d, want 2", got)
+	}
+
+	if _, ok := changed["root"]; ok {
+		t.Fatal("an unchanged threshold was reported as drift")
+	}
+	if got := changed["timestamp"]; got != [2]int{2, 1} {
+		t.Fatalf("drift for timestamp is %v, want [2 1]", got)
+	}
+}
+
+func TestForgetKeepsTheEntry(t *testing.T) {
+	s := New("/store")
+	s.Add(Entry{KeyID: "k1", Role: RoleTimestamp, File: "keys/online/k1", Status: StatusRetired})
+
+	path, ok := s.Forget("k1")
+	if !ok {
+		t.Fatal("Forget reported nothing to do")
+	}
+	if path != filepath.Join("/store", "keys", "online", "k1") {
+		t.Fatalf("path %q", path)
+	}
+
+	e, ok := s.ByID("k1")
+	if !ok {
+		t.Fatal("the entry was removed instead of keeping the audit trail")
+	}
+	if e.File != "" {
+		t.Fatalf("file reference %q still recorded", e.File)
+	}
+	if _, ok := s.Forget("k1"); ok {
+		t.Fatal("Forget is not idempotent")
 	}
 }

@@ -81,7 +81,6 @@ func BuildBootstrapRoot(in BootstrapInput) (canonical.Doc, error) {
 	all = append(all, in.Timestamp.Keys...)
 	all = append(all, in.Snapshot.Keys...)
 	all = append(all, in.Targets.Keys...)
-	all = append(all, in.Delegation.Keys...)
 	for _, k := range all {
 		if _, seen := keys[k.ID]; seen {
 			return nil, fmt.Errorf("key %s is used twice", k.ID)

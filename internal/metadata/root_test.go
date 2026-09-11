@@ -227,3 +227,41 @@ func TestBuildRootRejectsUnknownRole(t *testing.T) {
 		t.Fatal("expected an error for a role that is not in root")
 	}
 }
+
+// Bootstrap used to put the delegation's keys in root, where no role refers to
+// them and no rotation can reach them. Rebuilding root is the only chance to
+// sweep them out of an existing repository.
+func TestBuildRootDropsKeysNoRoleRefersTo(t *testing.T) {
+	current, _ := currentRoot(t)
+	signed := signedOf(t, current)
+	orphans := newKeys(t, 2)
+	for _, k := range orphans {
+		signed["keys"].(canonical.Doc)[k.ID] = keyObject(k)
+	}
+
+	next, err := BuildRoot(current, RootChange{
+		Role:           "timestamp",
+		NewKeys:        newKeys(t, 1),
+		Threshold:      1,
+		ExpirationDays: 100,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	keyDocs := signedOf(t, next)["keys"].(canonical.Doc)
+	for _, k := range orphans {
+		if _, ok := keyDocs[k.ID]; ok {
+			t.Fatalf("orphan key %s survived the rebuild", k.ID)
+		}
+	}
+
+	roles := signedOf(t, next)["roles"].(canonical.Doc)
+	for name, v := range roles {
+		for _, id := range stringList(v.(canonical.Doc)["keyids"]) {
+			if _, ok := keyDocs[id]; !ok {
+				t.Fatalf("role %s refers to key %s that was dropped", name, id)
+			}
+		}
+	}
+}

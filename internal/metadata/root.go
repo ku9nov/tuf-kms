@@ -102,6 +102,7 @@ func BuildRoot(current canonical.Doc, ch RootChange) (canonical.Doc, error) {
 
 	target["keyids"] = newIDs
 	target["threshold"] = ch.Threshold
+	dropOrphanKeys(keyStore, roles)
 
 	if ch.Role != "root" {
 		after, err := canonical.Encode(roles["root"])
@@ -197,4 +198,22 @@ func stringList(v any) []string {
 		}
 	}
 	return out
+}
+
+func dropOrphanKeys(keyStore, roles canonical.Doc) {
+	used := map[string]bool{}
+	for _, v := range roles {
+		role, ok := v.(map[string]any)
+		if !ok {
+			continue
+		}
+		for _, id := range stringList(role["keyids"]) {
+			used[id] = true
+		}
+	}
+	for id := range keyStore {
+		if !used[id] {
+			delete(keyStore, id)
+		}
+	}
 }
