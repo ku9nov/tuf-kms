@@ -28,8 +28,8 @@ jobs:
             echo "no '## X.Y.Z' header found in CHANGELOG.md" >&2
             exit 1
           fi
-          awk '/^## [0-9]+\.[0-9]+\.[0-9]+/{n++; if (n==2) exit; next} n==1' CHANGELOG.md > changelog.txt
-          if [ ! -s changelog.txt ]; then
+          awk '/^## [0-9]+\.[0-9]+\.[0-9]+/{n++; if (n==2) exit; next} n==1' CHANGELOG.md > "$RUNNER_TEMP/changelog.txt"
+          if [ ! -s "$RUNNER_TEMP/changelog.txt" ]; then
             echo "changelog section for $version is empty" >&2
             exit 1
           fi
@@ -38,17 +38,22 @@ jobs:
       - name: Create tag
         run: |
           set -euo pipefail
-          if git ls-remote --exit-code --tags origin "refs/tags/$version" >/dev/null 2>&1; then
-            echo "tag $version already exists, bump the version in CHANGELOG.md" >&2
-            exit 1
+          git fetch --tags --force origin
+          if git rev-parse -q --verify "refs/tags/$version" >/dev/null; then
+            if [ "$(git rev-list -n1 "$version")" != "$GITHUB_SHA" ]; then
+              echo "tag $version already exists on another commit, bump the version in CHANGELOG.md" >&2
+              exit 1
+            fi
+            echo "tag $version already points at this commit, reusing it"
+          else
+            git config user.name  "github-actions[bot]"
+            git config user.email "github-actions[bot]@users.noreply.github.com"
+            git tag -a "$version" -m "$version"
+            git push origin "$version"
           fi
-          git config user.name  "github-actions[bot]"
-          git config user.email "github-actions[bot]@users.noreply.github.com"
-          git tag -a "$version" -m "$version"
-          git push origin "$version"
 
       - uses: goreleaser/goreleaser-action@v6
         with:
-          args: release --clean --release-notes=changelog.txt
+          args: release --clean --release-notes=${{ runner.temp }}/changelog.txt
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
