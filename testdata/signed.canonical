@@ -1,0 +1,1 @@
+{"_type":"root","consistent_snapshot":true,"custom":{"empty":null,"nested":[1,2,3],"note":"quote \" and backslash \\"},"expires":"2027-01-02T03:04:05Z","roles":{"root":{"keyids":["bbb","aaa"],"threshold":2},"targets":{"keyids":["ccc"],"threshold":1}},"spec_version":"1.0.31","version":7}

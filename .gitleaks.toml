@@ -1,0 +1,9 @@
+[extend]
+useDefault = true
+
+[allowlist]
+description = "testdata holds throwaway fixture keys, not credentials"
+paths = [
+  '''^testdata/.*\.pem$''',
+  '''^testdata/golden\.json$''',
+]
