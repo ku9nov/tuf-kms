@@ -2,6 +2,7 @@ package metadata
 
 import (
 	"fmt"
+	"math"
 	"time"
 
 	"github.com/ku9nov/tuf-kms/internal/canonical"
@@ -19,6 +20,9 @@ type Check struct {
 	Name string
 	OK   bool
 	Note string
+	// A failed Warning does not block submission: the answer is legitimate in
+	// some flows and only worth the operator's attention.
+	Warning bool
 }
 
 type VerifyInput struct {
@@ -60,23 +64,34 @@ func Verify(in VerifyInput) ([]Check, error) {
 	if err != nil {
 		return nil, fmt.Errorf("%s: %w", in.Role, err)
 	}
-	expiry, parseErr := time.Parse(timeFormat, expires)
-	if parseErr != nil {
-		expiry, parseErr = time.Parse(time.RFC3339, expires)
-	}
+	expiry, parseErr := ParseExpiry(expires)
 	switch {
 	case parseErr != nil:
 		checks = append(checks, Check{Name: "expiry is valid", OK: false, Note: fmt.Sprintf("cannot parse %q", expires)})
 	case !expiry.After(now):
 		checks = append(checks, Check{Name: "expiry is valid", OK: false, Note: "already expired: " + expires})
 	default:
-		days := int(expiry.Sub(now).Hours() / 24)
+		// Rounded up, so a document just over the server's ceiling is caught
+		// here instead of being rejected after it was pasted into the dashboard.
+		days := int(math.Ceil(expiry.Sub(now).Hours() / 24))
 		max := MaxExpirationDays(in.Role)
 		checks = append(checks, Check{
 			Name: "expiry within server limit",
 			OK:   days <= max,
 			Note: fmt.Sprintf("%d days, limit %d", days, max),
 		})
+		if min := MinSaneExpirationDays(in.Role); days < min {
+			// Root is the only role nothing renews on its own, so a short expiry
+			// there is a typo rather than a policy. For the others the server
+			// rewrites the value from its own settings at the next re-sign, so a
+			// short one is survivable and only worth flagging.
+			checks = append(checks, Check{
+				Name:    "expiry leaves room to act",
+				OK:      false,
+				Warning: in.Role != "root",
+				Note:    fmt.Sprintf("%d days, expected at least %d for %s", days, min, in.Role),
+			})
+		}
 	}
 
 	// Keys the document itself introduces count too: a root rotation is signed

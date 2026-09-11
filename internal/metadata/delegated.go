@@ -172,6 +172,18 @@ func delegatedKeyIDsExcept(roles []any, skip string) map[string]bool {
 	return used
 }
 
+// ParseExpiry accepts the form TUF metadata uses and plain RFC3339.
+func ParseExpiry(expires string) (time.Time, error) {
+	if t, err := time.Parse(timeFormat, expires); err == nil {
+		return t, nil
+	}
+	t, err := time.Parse(time.RFC3339, expires)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("cannot parse expires %q: %w", expires, err)
+	}
+	return t, nil
+}
+
 // RemainingDays is the default expiry for a rotation: keep the lifetime the
 // role already has, instead of inventing a number that contradicts the app's
 // configured interval.
@@ -179,11 +191,9 @@ func RemainingDays(expires string, now time.Time) int {
 	if now.IsZero() {
 		now = time.Now()
 	}
-	t, err := time.Parse(timeFormat, expires)
+	t, err := ParseExpiry(expires)
 	if err != nil {
-		if t, err = time.Parse(time.RFC3339, expires); err != nil {
-			return 1
-		}
+		return 1
 	}
 	days := int(math.Ceil(t.Sub(now).Hours() / 24))
 	if days < MinExpirationDays {

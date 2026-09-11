@@ -96,7 +96,11 @@ func runVerify(cmd *cobra.Command, path, trustDir string) error {
 		fmt.Fprintf(out, "%s:\n", part.role)
 		for _, c := range checks {
 			mark := "ok  "
-			if !c.OK {
+			switch {
+			case c.OK:
+			case c.Warning:
+				mark = "warn"
+			default:
 				mark = "FAIL"
 				failures++
 			}

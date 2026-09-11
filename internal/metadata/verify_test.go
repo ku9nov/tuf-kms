@@ -210,3 +210,114 @@ func TestVerifyCatchesUnknownSigner(t *testing.T) {
 		t.Fatal("a signature from a key nobody knows must be reported")
 	}
 }
+
+func checkNamed(checks []Check, name string) (Check, bool) {
+	for _, c := range checks {
+		if c.Name == name {
+			return c, true
+		}
+	}
+	return Check{}, false
+}
+
+// The 1-day root that nearly took the repository down passed every check the
+// verifier had: it only ever looked at the ceiling.
+func TestVerifyRejectsShortRootExpiry(t *testing.T) {
+	doc, k, pk := verifiableRoot(t)
+	signed := doc["signed"].(canonical.Doc)
+	signed["expires"] = time.Now().AddDate(0, 0, 1).UTC().Format(timeFormat)
+
+	sig, err := k.Sign(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks, err := Verify(VerifyInput{
+		Role:             "root",
+		Doc:              doc,
+		Signatures:       []Signature{{KeyID: k.ID, Sig: sig}},
+		TrustedKeys:      map[string]PublicKey{k.ID: pk},
+		TrustedKeyIDs:    []string{k.ID},
+		TrustedThreshold: 1,
+		TrustedVersion:   4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c, ok := checkNamed(checks, "expiry leaves room to act")
+	if !ok {
+		t.Fatal("no lower-bound check on the expiry")
+	}
+	if c.OK {
+		t.Fatal("a 1-day root expiry was accepted")
+	}
+	if c.Warning {
+		t.Fatal("a short root expiry must block, not warn: nothing renews root on its own")
+	}
+}
+
+// Elsewhere the server rewrites the value from its own settings at the next
+// re-sign, so a short one is survivable and must not block a submission.
+func TestVerifyOnlyWarnsOnShortDelegatedExpiry(t *testing.T) {
+	doc, k, pk := verifiableRoot(t)
+	signed := doc["signed"].(canonical.Doc)
+	signed["expires"] = time.Now().AddDate(0, 0, 1).UTC().Format(timeFormat)
+
+	sig, err := k.Sign(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks, err := Verify(VerifyInput{
+		Role:             "superRole",
+		Doc:              doc,
+		Signatures:       []Signature{{KeyID: k.ID, Sig: sig}},
+		TrustedKeys:      map[string]PublicKey{k.ID: pk},
+		TrustedKeyIDs:    []string{k.ID},
+		TrustedThreshold: 1,
+		TrustedVersion:   4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c, ok := checkNamed(checks, "expiry leaves room to act")
+	if !ok {
+		t.Fatal("no lower-bound check on the expiry")
+	}
+	if !c.Warning {
+		t.Fatal("a short delegated expiry must warn, not block")
+	}
+}
+
+// Truncating rounded a document just over the ceiling back under it, so the
+// server rejected what 'verify' had just passed.
+func TestVerifyRoundsExpiryUpAgainstTheLimit(t *testing.T) {
+	doc, k, pk := verifiableRoot(t)
+	signed := doc["signed"].(canonical.Doc)
+	signed["expires"] = time.Now().Add(time.Duration(MaxRootExpirationDays)*24*time.Hour + 12*time.Hour).UTC().Format(timeFormat)
+
+	sig, err := k.Sign(signed)
+	if err != nil {
+		t.Fatal(err)
+	}
+	checks, err := Verify(VerifyInput{
+		Role:             "root",
+		Doc:              doc,
+		Signatures:       []Signature{{KeyID: k.ID, Sig: sig}},
+		TrustedKeys:      map[string]PublicKey{k.ID: pk},
+		TrustedKeyIDs:    []string{k.ID},
+		TrustedThreshold: 1,
+		TrustedVersion:   4,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	c, ok := checkNamed(checks, "expiry within server limit")
+	if !ok {
+		t.Fatal("no ceiling check on the expiry")
+	}
+	if c.OK {
+		t.Fatalf("%.1f days past the limit was accepted (%s)", 0.5, c.Note)
+	}
+}

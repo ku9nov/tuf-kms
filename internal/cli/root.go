@@ -34,6 +34,7 @@ func Execute() error {
 	root.AddCommand(importCmd())
 	root.AddCommand(initCmd())
 	root.AddCommand(keysCmd())
+	root.AddCommand(renewCmd())
 	root.AddCommand(rotateCmd())
 	root.AddCommand(verifyCmd())
 	root.AddCommand(versionCmd())

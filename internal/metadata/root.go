@@ -116,6 +116,38 @@ func BuildRoot(current canonical.Doc, ch RootChange) (canonical.Doc, error) {
 	return canonical.Doc{"signatures": []any{}, "signed": signed}, nil
 }
 
+// RenewRoot advances only the version and the expiry. Keys, thresholds and
+// roles are untouched, so the signatures of the keys root already has satisfy
+// both the outgoing and the incoming document, and no key is replaced.
+func RenewRoot(current canonical.Doc, expirationDays int, now time.Time) (canonical.Doc, error) {
+	if err := CheckExpiration("root", expirationDays); err != nil {
+		return nil, err
+	}
+
+	currentSigned, err := canonical.Object(current, "signed")
+	if err != nil {
+		return nil, fmt.Errorf("current root: %w", err)
+	}
+	if t, _ := canonical.String(currentSigned, "_type"); t != "root" {
+		return nil, fmt.Errorf("expected root metadata, got _type %q", t)
+	}
+	signed := canonical.CopyDoc(currentSigned)
+
+	version, err := canonical.Int(signed, "version")
+	if err != nil {
+		return nil, fmt.Errorf("current root: %w", err)
+	}
+	signed["version"] = version + 1
+
+	expires, err := nextExpiry(signed, now, expirationDays)
+	if err != nil {
+		return nil, err
+	}
+	signed["expires"] = expires
+
+	return canonical.Doc{"signatures": []any{}, "signed": signed}, nil
+}
+
 // Expiry counts from now, never from the previous expiry. The Python scripts
 // add the interval to the old value, which keeps an already-expired role expired
 // and, on repeated rotations, pushes the lifetime out further every time.
@@ -129,10 +161,8 @@ func nextExpiry(signed canonical.Doc, now time.Time, days int) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if _, err := time.Parse(timeFormat, current); err != nil {
-		if _, err := time.Parse(time.RFC3339, current); err != nil {
-			return "", fmt.Errorf("cannot parse current expires %q: %w", current, err)
-		}
+	if _, err := ParseExpiry(current); err != nil {
+		return "", err
 	}
 
 	return now.UTC().AddDate(0, 0, days).Format(timeFormat), nil

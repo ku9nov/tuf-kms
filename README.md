@@ -48,6 +48,17 @@ tuf-kms rotate role targets          # or snapshot, timestamp
 tuf-kms rotate delegated default
 ```
 
+Every rotation publishes a new root version, so every rotation carries a root
+expiry. `--root-expires` sets it; left out, root keeps the expiry it has. No
+other role's lifetime is settable here — the server recomputes those from its
+own settings each time it re-signs.
+
+To push root's expiry out without replacing any key:
+
+```
+tuf-kms renew root --expires 364
+```
+
 Each command prints exactly what to paste where. Check the result first:
 
 ```

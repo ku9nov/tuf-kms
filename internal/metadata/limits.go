@@ -32,6 +32,21 @@ func MaxExpirationDays(role string) int {
 	}
 }
 
+// Below these a document is still valid for the server but almost certainly a
+// typo: the role would need another signing ceremony almost immediately.
+func MinSaneExpirationDays(role string) int {
+	switch strings.ToLower(role) {
+	case "root":
+		return 30
+	case "targets", "snapshot":
+		return 2
+	case "timestamp":
+		return 1
+	default:
+		return 7
+	}
+}
+
 func CheckExpiration(role string, days int) error {
 	max := MaxExpirationDays(role)
 	if days < MinExpirationDays || days > max {

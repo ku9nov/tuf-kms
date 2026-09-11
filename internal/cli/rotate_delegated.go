@@ -10,37 +10,38 @@ import (
 	"github.com/ku9nov/tuf-kms/internal/keys"
 	"github.com/ku9nov/tuf-kms/internal/keystore"
 	"github.com/ku9nov/tuf-kms/internal/metadata"
+	"github.com/ku9nov/tuf-kms/internal/trust"
 	"github.com/spf13/cobra"
 )
 
 func rotateDelegatedCmd() *cobra.Command {
 	var (
-		keyCount         int
-		threshold        int
-		targetsExpires   int
-		delegatedExpires int
-		trustDir         string
+		keyCount  int
+		threshold int
+		trustDir  string
 	)
 
 	cmd := &cobra.Command{
 		Use:   "delegated <role>",
 		Short: "Rotate the keys of one delegated role",
-		Args:  cobra.ExactArgs(1),
+		Long: "The expiry of targets and of the delegated role is kept at the lifetime\n" +
+			"each has now. There is no flag for it: the server rewrites both from its\n" +
+			"own settings at the next re-sign, so any value chosen here would only\n" +
+			"survive until the next artifact is published.",
+		Args: cobra.ExactArgs(1),
 		RunE: func(cmd *cobra.Command, args []string) error {
-			return runRotateDelegated(cmd, args[0], keyCount, threshold, targetsExpires, delegatedExpires, trustDir)
+			return runRotateDelegated(cmd, args[0], keyCount, threshold, trustDir)
 		},
 	}
 
 	fl := cmd.Flags()
 	fl.IntVar(&keyCount, "keys", 0, "number of new keys (default: as many as the role has now)")
 	fl.IntVar(&threshold, "threshold", 0, "new threshold (default: the role's current threshold)")
-	fl.IntVar(&targetsExpires, "targets-expires", 0, "targets expiration in days (default: the lifetime it has now)")
-	fl.IntVar(&delegatedExpires, "expires", 0, "delegated role expiration in days (default: the lifetime it has now)")
 	fl.StringVar(&trustDir, "trust-dir", "", "use metadata from this directory instead of fetching")
 	return cmd
 }
 
-func runRotateDelegated(cmd *cobra.Command, role string, keyCount, threshold, targetsExpires, delegatedExpires int, trustDir string) error {
+func runRotateDelegated(cmd *cobra.Command, role string, keyCount, threshold int, trustDir string) error {
 	cfg, err := config.Load(flagDir)
 	if err != nil {
 		return err
@@ -74,19 +75,13 @@ func runRotateDelegated(cmd *cobra.Command, role string, keyCount, threshold, ta
 		return err
 	}
 
-	if targetsExpires == 0 {
-		expires, err := snap.Expires("targets")
-		if err != nil {
-			return err
-		}
-		targetsExpires = metadata.RemainingDays(expires, time.Time{})
+	targetsExpires, err := remainingDaysOf(snap, "targets")
+	if err != nil {
+		return err
 	}
-	if delegatedExpires == 0 {
-		expires, err := snap.Expires(role)
-		if err != nil {
-			return err
-		}
-		delegatedExpires = metadata.RemainingDays(expires, time.Time{})
+	delegatedExpires, err := remainingDaysOf(snap, role)
+	if err != nil {
+		return err
 	}
 
 	if err := metadata.CheckExpiration("targets", targetsExpires); err != nil {
@@ -261,4 +256,14 @@ func delegatedShape(targets canonical.Doc, role string) (roleShape, error) {
 		return roleShape{keyCount: len(ids), threshold: int(threshold)}, nil
 	}
 	return roleShape{}, fmt.Errorf("delegated role %q is not listed in targets delegations", role)
+}
+
+// Both documents must carry an expiry, but the operator does not get to pick
+// it: the server recomputes it from its own policy at the next re-sign.
+func remainingDaysOf(snap *trust.Snapshot, role string) (int, error) {
+	expires, err := snap.Expires(role)
+	if err != nil {
+		return 0, err
+	}
+	return metadata.RemainingDays(expires, time.Time{}), nil
 }
