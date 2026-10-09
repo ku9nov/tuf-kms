@@ -1,0 +1,74 @@
+# RSTUF on its published images, for e2e/rstuf/run.sh.
+# E2E_WORK_DIR is set by the script; everything the worker reads lives there.
+
+name: tuf-kms-e2e-rstuf
+
+volumes:
+  storage:
+
+services:
+  postgres:
+    image: postgres:17.5-alpine3.21
+    environment:
+      - POSTGRES_PASSWORD=e2e-only
+    healthcheck:
+      test: ["CMD", "pg_isready", "-U", "postgres", "-d", "postgres"]
+      interval: 1s
+      retries: 60
+
+  redis:
+    image: redis:8.0.0-alpine3.21
+    healthcheck:
+      test: ["CMD", "redis-cli", "ping"]
+      interval: 1s
+      retries: 60
+
+  api:
+    image: ghcr.io/repository-service-tuf/repository-service-tuf-api:${RSTUF_API_VERSION:-v1.0.1}
+    environment:
+      - RSTUF_BROKER_SERVER=redis://redis
+      - RSTUF_REDIS_SERVER=redis://redis
+    ports:
+      - "127.0.0.1:18000:80"
+    depends_on:
+      redis:
+        condition: service_healthy
+
+  worker:
+    image: ghcr.io/repository-service-tuf/repository-service-tuf-worker:${RSTUF_WORKER_VERSION:-v1.0.2}
+    environment:
+      - RSTUF_STORAGE_BACKEND=LocalStorage
+      - RSTUF_LOCAL_STORAGE_BACKEND_PATH=/var/opt/repository-service-tuf/storage
+      - RSTUF_ONLINE_KEY_DIR=/var/opt/repository-service-tuf/key_storage
+      - RSTUF_BROKER_SERVER=redis://redis
+      - RSTUF_REDIS_SERVER=redis://redis
+      - RSTUF_DB_SERVER=postgresql://postgres:e2e-only@postgres:5432
+    volumes:
+      - storage:/var/opt/repository-service-tuf/storage
+      # tuf-kms writes the generated online keys here, the worker reads them
+      - ${E2E_WORK_DIR}/kms/keys/online:/var/opt/repository-service-tuf/key_storage:ro
+      # stands in for a KMS: keys tuf-kms never sees, reached through file2:
+      - ${E2E_WORK_DIR}/external-keys:/external:ro
+    depends_on:
+      redis:
+        condition: service_healthy
+      postgres:
+        condition: service_healthy
+
+  # Public metadata, what clients and 'tuf-kms fetch' read.
+  metadata:
+    image: python:3.13-slim
+    command: python -m http.server -d /storage 8080
+    volumes:
+      - storage:/storage:ro
+    ports:
+      - "127.0.0.1:18001:8080"
+
+  # RSTUF signs only the hashes; the artifacts themselves are served from here.
+  artifacts:
+    image: python:3.13-slim
+    command: python -m http.server -d /files 8080
+    volumes:
+      - ${E2E_WORK_DIR}/files:/files:ro
+    ports:
+      - "127.0.0.1:18002:8080"
