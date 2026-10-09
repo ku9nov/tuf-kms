@@ -62,7 +62,7 @@ func runRenewRoot(cmd *cobra.Command, expirationDays int, trustDir string, assum
 	if err := metadata.CheckExpiration("root", expirationDays); err != nil {
 		return err
 	}
-	if err := announceRootExpiry(out, snap, expirationDays, assumeYes); err != nil {
+	if err := announceRootExpiry(out, snap, time.Now().UTC().AddDate(0, 0, expirationDays), assumeYes); err != nil {
 		return err
 	}
 

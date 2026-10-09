@@ -45,11 +45,6 @@ func runVerify(cmd *cobra.Command, path, trustDir string) error {
 	if trustDir == "" {
 		trustDir = cfg.TrustDir()
 	}
-	snap, err := trust.LoadOffline(trustDir)
-	if err != nil {
-		return err
-	}
-
 	if path == "" {
 		path, err = lastOutput(cfg)
 		if err != nil {
@@ -66,34 +61,54 @@ func runVerify(cmd *cobra.Command, path, trustDir string) error {
 		return err
 	}
 
-	out := cmd.OutOrStdout()
-	fmt.Fprintf(out, "Verifying %s\n", path)
-	fmt.Fprintf(out, "against trusted metadata in %s\n\n", trustDir)
-
-	parts := documentsToVerify(doc)
-
-	// A rotation request carries the role definition it is meant to satisfy:
-	// the delegated metadata is signed by the keys the new targets document
-	// introduces, not by the ones currently trusted.
-	var authority canonical.Doc
-	for _, part := range parts {
-		if part.role == "targets" && len(parts) > 1 {
-			authority = part.doc
-		}
-	}
-
-	failures := 0
-	for _, part := range parts {
-		in, err := verifyInputFor(snap, authority, part.role, part.doc, signatures[part.role])
+	var inputs []metadata.VerifyInput
+	against := "trusted metadata in " + trustDir
+	if root, ok := bootstrapRoot(doc); ok {
+		in, err := bootstrapVerifyInput(root, signatures["root"])
 		if err != nil {
 			return err
 		}
+		inputs = append(inputs, in)
+		against = "the root role it defines (bootstrap: nothing is trusted yet)"
+	} else {
+		snap, err := trust.LoadOffline(trustDir)
+		if err != nil {
+			return err
+		}
+
+		parts := documentsToVerify(doc)
+
+		// A rotation request carries the role definition it is meant to satisfy:
+		// the delegated metadata is signed by the keys the new targets document
+		// introduces, not by the ones currently trusted.
+		var authority canonical.Doc
+		for _, part := range parts {
+			if part.role == "targets" && len(parts) > 1 {
+				authority = part.doc
+			}
+		}
+
+		for _, part := range parts {
+			in, err := verifyInputFor(snap, authority, part.role, part.doc, signatures[part.role])
+			if err != nil {
+				return err
+			}
+			inputs = append(inputs, in)
+		}
+	}
+
+	out := cmd.OutOrStdout()
+	fmt.Fprintf(out, "Verifying %s\n", path)
+	fmt.Fprintf(out, "against %s\n\n", against)
+
+	failures := 0
+	for _, in := range inputs {
 		checks, err := metadata.Verify(in)
 		if err != nil {
 			return err
 		}
 
-		fmt.Fprintf(out, "%s:\n", part.role)
+		fmt.Fprintf(out, "%s:\n", in.Role)
 		for _, c := range checks {
 			mark := "ok  "
 			switch {
@@ -152,22 +167,7 @@ func documentsToVerify(doc canonical.Doc) []docPart {
 }
 
 func verifyInputFor(snap *trust.Snapshot, authority canonical.Doc, role string, doc canonical.Doc, sigs []metadata.Signature) (metadata.VerifyInput, error) {
-	in := metadata.VerifyInput{Role: role, Doc: doc, Signatures: sigs}
-
-	// Signatures already embedded in the document count as well.
-	if embedded, ok := doc["signatures"].([]any); ok {
-		for _, s := range embedded {
-			entry, ok := s.(map[string]any)
-			if !ok {
-				continue
-			}
-			keyid, _ := entry["keyid"].(string)
-			sig, _ := entry["sig"].(string)
-			if keyid != "" && sig != "" {
-				in.Signatures = append(in.Signatures, metadata.Signature{KeyID: keyid, Sig: sig})
-			}
-		}
-	}
+	in := metadata.VerifyInput{Role: role, Doc: doc, Signatures: append(sigs, embeddedSignatures(doc)...)}
 
 	version, err := snap.Version(role)
 	if err == nil {
@@ -187,6 +187,75 @@ func verifyInputFor(snap *trust.Snapshot, authority canonical.Doc, role string, 
 	in.TrustedThreshold = threshold
 	in.TrustedKeys = keySet
 	return in, nil
+}
+
+// Signatures already embedded in the document count as well.
+func embeddedSignatures(doc canonical.Doc) []metadata.Signature {
+	var out []metadata.Signature
+	embedded, _ := doc["signatures"].([]any)
+	for _, s := range embedded {
+		entry, ok := s.(map[string]any)
+		if !ok {
+			continue
+		}
+		keyid, _ := entry["keyid"].(string)
+		sig, _ := entry["sig"].(string)
+		if keyid != "" && sig != "" {
+			out = append(out, metadata.Signature{KeyID: keyid, Sig: sig})
+		}
+	}
+	return out
+}
+
+// A bootstrap payload wraps the first root under metadata.root and, unlike a
+// rotation request, names no role.
+func bootstrapRoot(doc canonical.Doc) (canonical.Doc, bool) {
+	if _, isRequest := doc["role"]; isRequest {
+		return nil, false
+	}
+	meta, err := canonical.Object(doc, "metadata")
+	if err != nil {
+		return nil, false
+	}
+	root, err := canonical.Object(meta, "root")
+	if err != nil {
+		return nil, false
+	}
+	return root, true
+}
+
+// The first root has no predecessor, so it has to satisfy its own root role.
+// trust/ is not consulted: right after 'bootstrap generate' it holds only this
+// same root.
+func bootstrapVerifyInput(root canonical.Doc, sigs []metadata.Signature) (metadata.VerifyInput, error) {
+	signed, err := canonical.Object(root, "signed")
+	if err != nil {
+		return metadata.VerifyInput{}, fmt.Errorf("bootstrap root: %w", err)
+	}
+	roles, err := canonical.Object(signed, "roles")
+	if err != nil {
+		return metadata.VerifyInput{}, fmt.Errorf("bootstrap root: %w", err)
+	}
+	rootRole, err := canonical.Object(roles, "root")
+	if err != nil {
+		return metadata.VerifyInput{}, fmt.Errorf("bootstrap root: %w", err)
+	}
+	threshold, err := canonical.Int(rootRole, "threshold")
+	if err != nil {
+		return metadata.VerifyInput{}, fmt.Errorf("bootstrap root role: %w", err)
+	}
+	if threshold < 1 {
+		return metadata.VerifyInput{}, fmt.Errorf("bootstrap root role: threshold %d, must be at least 1", threshold)
+	}
+
+	return metadata.VerifyInput{
+		Role:             "root",
+		Doc:              root,
+		Signatures:       append(sigs, embeddedSignatures(root)...),
+		TrustedKeys:      publicKeysOfDoc(signed["keys"]),
+		TrustedKeyIDs:    stringsOf(rootRole["keyids"]),
+		TrustedThreshold: int(threshold),
+	}, nil
 }
 
 // Reads a delegated role's definition out of a targets document.

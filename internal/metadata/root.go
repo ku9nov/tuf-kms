@@ -16,6 +16,7 @@ type RootChange struct {
 	NewKeys        []PublicKey
 	Threshold      int
 	ExpirationDays int
+	KeepExpiry     bool
 	Now            time.Time
 }
 
@@ -30,8 +31,10 @@ func BuildRoot(current canonical.Doc, ch RootChange) (canonical.Doc, error) {
 	if err := CheckThreshold(ch.Role, ch.Threshold, len(ch.NewKeys)); err != nil {
 		return nil, err
 	}
-	if err := CheckExpiration("root", ch.ExpirationDays); err != nil {
-		return nil, err
+	if !ch.KeepExpiry {
+		if err := CheckExpiration("root", ch.ExpirationDays); err != nil {
+			return nil, err
+		}
 	}
 
 	currentSigned, err := canonical.Object(current, "signed")
@@ -48,11 +51,17 @@ func BuildRoot(current canonical.Doc, ch RootChange) (canonical.Doc, error) {
 	}
 	signed["version"] = version + 1
 
-	expires, err := nextExpiry(signed, ch.Now, ch.ExpirationDays)
-	if err != nil {
-		return nil, err
+	if ch.KeepExpiry {
+		if err := checkStillValid(signed, ch.Now); err != nil {
+			return nil, err
+		}
+	} else {
+		expires, err := nextExpiry(signed, ch.Now, ch.ExpirationDays)
+		if err != nil {
+			return nil, err
+		}
+		signed["expires"] = expires
 	}
-	signed["expires"] = expires
 
 	roles, err := canonical.Object(signed, "roles")
 	if err != nil {
@@ -167,6 +176,26 @@ func nextExpiry(signed canonical.Doc, now time.Time, days int) (string, error) {
 	}
 
 	return now.UTC().AddDate(0, 0, days).Format(timeFormat), nil
+}
+
+// Keeping an expiry only makes sense while it is still ahead: carried over from
+// expired metadata it would publish a root that is dead on arrival.
+func checkStillValid(signed canonical.Doc, now time.Time) error {
+	if now.IsZero() {
+		now = time.Now()
+	}
+	current, err := canonical.String(signed, "expires")
+	if err != nil {
+		return err
+	}
+	t, err := ParseExpiry(current)
+	if err != nil {
+		return err
+	}
+	if !t.After(now) {
+		return fmt.Errorf("root expired at %s, it cannot be kept: set a new expiry", current)
+	}
+	return nil
 }
 
 func keyIDsOfOtherRoles(roles canonical.Doc, skip string) map[string]bool {

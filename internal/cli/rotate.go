@@ -3,6 +3,7 @@ package cli
 import (
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -49,31 +50,42 @@ func (f *rotateFlags) bind(cmd *cobra.Command) {
 // Every rotation republishes root, so every rotation carries a root expiry.
 // The flag can only ever mean root: an online role's own lifetime is server
 // policy, rewritten from the server's settings at its next re-sign.
-func (f *rotateFlags) resolveRootExpires(cmd *cobra.Command, role string, snap *trust.Snapshot) (int, error) {
+//
+// keep means root's current expires is carried over verbatim; days is then only
+// what remains of it, for display. Recomputing "now + remaining days" instead
+// would round and move the expiry on every rotation.
+func (f *rotateFlags) resolveRootExpires(cmd *cobra.Command, role string, snap *trust.Snapshot) (days int, keep bool, err error) {
 	fl := cmd.Flags()
 
 	if fl.Changed("expires") {
 		if role != keystore.RoleRoot {
-			return 0, fmt.Errorf("--expires here would change ROOT, not %s.\n"+
+			return 0, false, fmt.Errorf("--expires here would change ROOT, not %s.\n"+
 				"       %s's own lifetime is server policy (%s_EXPIRATION), change it in\n"+
 				"       Dashboard -> TUF -> Config. Did you mean --root-expires?",
 				role, role, strings.ToUpper(role))
 		}
 		if fl.Changed("root-expires") {
-			return 0, fmt.Errorf("--expires and --root-expires are the same flag, pass only --root-expires")
+			return 0, false, fmt.Errorf("--expires and --root-expires are the same flag, pass only --root-expires")
 		}
 		fmt.Fprintln(os.Stderr, "note: --expires is now --root-expires")
-		return f.legacyExpires, nil
+		return f.legacyExpires, false, nil
 	}
 	if fl.Changed("root-expires") {
-		return f.rootExpires, nil
+		return f.rootExpires, false, nil
 	}
 
 	expires, err := snap.Expires(keystore.RoleRoot)
 	if err != nil {
-		return 0, err
+		return 0, false, err
 	}
-	return metadata.RemainingDays(expires, time.Time{}), nil
+	t, err := metadata.ParseExpiry(expires)
+	if err != nil {
+		return 0, false, err
+	}
+	if !t.After(time.Now()) {
+		return 0, false, fmt.Errorf("root expired at %s, there is no expiry to keep: pass --root-expires", expires)
+	}
+	return metadata.RemainingDays(expires, time.Time{}), true, nil
 }
 
 // A lower threshold means fewer keys have to agree, which is the one parameter
@@ -95,16 +107,12 @@ func announceThreshold(out io.Writer, role string, current, next, keyCount int, 
 
 // Shortening root's lifetime is the one mistake this tool cannot walk back: the
 // only way to undo it is another root signing ceremony.
-func announceRootExpiry(out io.Writer, snap *trust.Snapshot, days int, assumeYes bool) error {
-	current, err := snap.Expires(keystore.RoleRoot)
+func announceRootExpiry(out io.Writer, snap *trust.Snapshot, next time.Time, assumeYes bool) error {
+	currentExpiry, err := currentRootExpiry(snap)
 	if err != nil {
 		return err
 	}
-	currentExpiry, err := metadata.ParseExpiry(current)
-	if err != nil {
-		return err
-	}
-	next := time.Now().UTC().AddDate(0, 0, days)
+	days := int(math.Ceil(time.Until(next).Hours() / 24))
 
 	fmt.Fprintf(out, "Root expires %s -> %s (%d days)\n",
 		currentExpiry.Format("2006-01-02"), next.Format("2006-01-02"), days)
@@ -115,6 +123,22 @@ func announceRootExpiry(out io.Writer, snap *trust.Snapshot, days int, assumeYes
 	return confirm(fmt.Sprintf(
 		"This shortens root's lifetime by %d day(s); undoing it needs another root signing ceremony. Continue?",
 		int(currentExpiry.Sub(next).Hours()/24)), assumeYes)
+}
+
+func currentRootExpiry(snap *trust.Snapshot) (time.Time, error) {
+	current, err := snap.Expires(keystore.RoleRoot)
+	if err != nil {
+		return time.Time{}, err
+	}
+	return metadata.ParseExpiry(current)
+}
+
+// The moment root will expire at once the rotation is live.
+func nextRootExpiry(snap *trust.Snapshot, days int, keep bool) (time.Time, error) {
+	if keep {
+		return currentRootExpiry(snap)
+	}
+	return time.Now().UTC().AddDate(0, 0, days), nil
 }
 
 func rotateRootCmd() *cobra.Command {
@@ -186,7 +210,7 @@ func runRotate(cmd *cobra.Command, role string, f *rotateFlags) error {
 	if err := announceThreshold(out, role, current.threshold, threshold, keyCount, f.assumeYes); err != nil {
 		return err
 	}
-	expirationDays, err := f.resolveRootExpires(cmd, role, snap)
+	expirationDays, keepExpiry, err := f.resolveRootExpires(cmd, role, snap)
 	if err != nil {
 		return err
 	}
@@ -194,7 +218,11 @@ func runRotate(cmd *cobra.Command, role string, f *rotateFlags) error {
 	if err := metadata.CheckExpiration("root", expirationDays); err != nil {
 		return err
 	}
-	if err := announceRootExpiry(out, snap, expirationDays, f.assumeYes); err != nil {
+	nextExpiry, err := nextRootExpiry(snap, expirationDays, keepExpiry)
+	if err != nil {
+		return err
+	}
+	if err := announceRootExpiry(out, snap, nextExpiry, f.assumeYes); err != nil {
 		return err
 	}
 
@@ -239,6 +267,7 @@ func runRotate(cmd *cobra.Command, role string, f *rotateFlags) error {
 		NewKeys:        publicKeysOf(newKeys),
 		Threshold:      threshold,
 		ExpirationDays: expirationDays,
+		KeepExpiry:     keepExpiry,
 	})
 	if err != nil {
 		return err

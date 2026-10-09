@@ -176,6 +176,31 @@ func TestBuildRootExpiryCountsFromNow(t *testing.T) {
 	}
 }
 
+func TestBuildRootKeepExpiryCarriesItOverVerbatim(t *testing.T) {
+	current, _ := currentRoot(t)
+	signedOf(t, current)["expires"] = "2027-10-08T12:02:57Z"
+	now := time.Date(2026, 10, 9, 12, 9, 47, 0, time.UTC)
+
+	next, err := BuildRoot(current, RootChange{Role: "root", NewKeys: newKeys(t, 1), Threshold: 1, KeepExpiry: true, Now: now})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, _ := canonical.String(signedOf(t, next), "expires"); got != "2027-10-08T12:02:57Z" {
+		t.Fatalf("expires %s, want it unchanged", got)
+	}
+}
+
+// Carried over from expired metadata, a kept expiry would publish a dead root.
+func TestBuildRootKeepExpiryRefusesExpiredRoot(t *testing.T) {
+	current, _ := currentRoot(t)
+	signedOf(t, current)["expires"] = "2020-01-01T00:00:00Z"
+	now := time.Date(2026, 3, 1, 12, 0, 0, 0, time.UTC)
+
+	if _, err := BuildRoot(current, RootChange{Role: "root", NewKeys: newKeys(t, 1), Threshold: 1, KeepExpiry: true, Now: now}); err == nil {
+		t.Fatal("an expired root's expiry was kept")
+	}
+}
+
 // Rotating metadata that already expired must produce something valid.
 func TestBuildRootRecoversFromExpiredMetadata(t *testing.T) {
 	current, _ := currentRoot(t)

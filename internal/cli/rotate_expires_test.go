@@ -33,7 +33,7 @@ func boundCmd(t *testing.T, args ...string) (*cobra.Command, *rotateFlags) {
 func TestExpiresIsRefusedWhenRotatingAnOnlineRole(t *testing.T) {
 	cmd, f := boundCmd(t, "--expires", "1")
 
-	_, err := f.resolveRootExpires(cmd, "timestamp", snapshotWithRootExpiry("2027-09-10T09:55:23Z"))
+	_, _, err := f.resolveRootExpires(cmd, "timestamp", snapshotWithRootExpiry("2027-09-10T09:55:23Z"))
 	if err == nil {
 		t.Fatal("--expires on 'rotate role' was accepted")
 	}
@@ -47,12 +47,12 @@ func TestExpiresIsRefusedWhenRotatingAnOnlineRole(t *testing.T) {
 func TestExpiresStillWorksWhenRotatingRoot(t *testing.T) {
 	cmd, f := boundCmd(t, "--expires", "200")
 
-	days, err := f.resolveRootExpires(cmd, "root", snapshotWithRootExpiry("2027-09-10T09:55:23Z"))
+	days, keep, err := f.resolveRootExpires(cmd, "root", snapshotWithRootExpiry("2027-09-10T09:55:23Z"))
 	if err != nil {
 		t.Fatal(err)
 	}
-	if days != 200 {
-		t.Fatalf("got %d days, want 200", days)
+	if days != 200 || keep {
+		t.Fatalf("got %d days keep=%v, want 200 days", days, keep)
 	}
 }
 
@@ -62,24 +62,51 @@ func TestRootExpiryIsPreservedByDefault(t *testing.T) {
 	cmd, f := boundCmd(t)
 	expires := time.Now().UTC().AddDate(0, 0, 120).Format("2006-01-02T15:04:05Z")
 
-	days, err := f.resolveRootExpires(cmd, "snapshot", snapshotWithRootExpiry(expires))
+	days, keep, err := f.resolveRootExpires(cmd, "snapshot", snapshotWithRootExpiry(expires))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if !keep {
+		t.Fatal("no flag given, yet root's expiry is not kept")
 	}
 	if days != 120 {
 		t.Fatalf("got %d days, want the 120 root already has", days)
 	}
 }
 
-func TestRootExpiresFlagWins(t *testing.T) {
-	cmd, f := boundCmd(t, "--root-expires", "30")
+// "now + remaining days" rounded the remainder up, so every rotation without a
+// flag moved root's expiry forward by up to a day. Kept means the same instant.
+func TestKeptRootExpiryIsAnnouncedAsTheSameInstant(t *testing.T) {
+	expires := time.Now().UTC().AddDate(0, 0, 120).Add(-7 * time.Hour).Truncate(time.Second)
+	snap := snapshotWithRootExpiry(expires.Format("2006-01-02T15:04:05Z"))
 
-	days, err := f.resolveRootExpires(cmd, "snapshot", snapshotWithRootExpiry("2027-09-10T09:55:23Z"))
+	next, err := nextRootExpiry(snap, 120, true)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if days != 30 {
-		t.Fatalf("got %d days, want 30", days)
+	if !next.Equal(expires) {
+		t.Fatalf("kept expiry is %s, want %s", next, expires)
+	}
+}
+
+func TestExpiredRootCannotBeKept(t *testing.T) {
+	cmd, f := boundCmd(t)
+
+	_, _, err := f.resolveRootExpires(cmd, "snapshot", snapshotWithRootExpiry("2020-01-01T00:00:00Z"))
+	if err == nil || !strings.Contains(err.Error(), "--root-expires") {
+		t.Fatalf("an expired root was kept, or the error does not say what to do: %v", err)
+	}
+}
+
+func TestRootExpiresFlagWins(t *testing.T) {
+	cmd, f := boundCmd(t, "--root-expires", "30")
+
+	days, keep, err := f.resolveRootExpires(cmd, "snapshot", snapshotWithRootExpiry("2027-09-10T09:55:23Z"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if days != 30 || keep {
+		t.Fatalf("got %d days keep=%v, want 30 days", days, keep)
 	}
 }
 
@@ -88,7 +115,8 @@ func TestShorteningRootExpiryNeedsConfirmation(t *testing.T) {
 	var out bytes.Buffer
 
 	// --yes stands in for the answer; without a terminal the prompt must not hang.
-	if err := announceRootExpiry(&out, snap, 30, true); err != nil {
+	in := func(days int) time.Time { return time.Now().UTC().AddDate(0, 0, days) }
+	if err := announceRootExpiry(&out, snap, in(30), true); err != nil {
 		t.Fatal(err)
 	}
 	if !strings.Contains(out.String(), "Root expires") {
@@ -96,12 +124,12 @@ func TestShorteningRootExpiryNeedsConfirmation(t *testing.T) {
 	}
 
 	out.Reset()
-	if err := announceRootExpiry(&out, snap, 30, false); err == nil {
+	if err := announceRootExpiry(&out, snap, in(30), false); err == nil {
 		t.Fatal("shortening root's lifetime went through unconfirmed")
 	}
 
 	out.Reset()
-	if err := announceRootExpiry(&out, snap, 364, false); err != nil {
+	if err := announceRootExpiry(&out, snap, in(364), false); err != nil {
 		t.Fatalf("extending root's lifetime must not ask: %v", err)
 	}
 }
