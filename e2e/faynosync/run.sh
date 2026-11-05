@@ -4,7 +4,8 @@
 #
 #   e2e/faynosync/run.sh          run and tear the stack down
 #   KEEP=1 e2e/faynosync/run.sh   leave the stack and e2e/.work/faynosync for debugging
-#   FAYNOSYNC_IMAGE=ku9nov/faynosync:v2.7.0 e2e/faynosync/run.sh   pin the server
+#   FAYNOSYNC_IMAGE=ku9nov/faynosync:v2.9.0 e2e/faynosync/run.sh   pin the server (2.9.0+)
+#   FAYNOSYNC_IMAGE=faynosync:local FAYNOSYNC_PULL=0 e2e/faynosync/run.sh   local build
 
 source "$(cd "$(dirname "$0")" && pwd)/../lib.sh"
 
@@ -165,13 +166,14 @@ mkdir -p "$kms_dir/keys/online"
 build_tuf_kms
 install_tuf_client
 compose down -v >/dev/null 2>&1 || true
-# latest moves with every release; never test against a stale local copy
-compose pull --quiet backend
+# latest moves with every release; never test against a stale local copy.
+# FAYNOSYNC_PULL=0 keeps a locally built image.
+[ "${FAYNOSYNC_PULL:-1}" = 0 ] || compose pull --quiet backend
 compose up -d --quiet-pull db cache s3 s3-web
 prepare_garage
 compose up -d backend
 wait_until 120 "faynoSync API" curl -sf "$api_url/health"
-log_info "server image: $(docker image inspect "${FAYNOSYNC_IMAGE:-ku9nov/faynosync:latest}" --format '{{index .RepoDigests 0}}')"
+log_info "server image: $(docker image inspect "${FAYNOSYNC_IMAGE:-ku9nov/faynosync:latest}" --format '{{if .RepoDigests}}{{index .RepoDigests 0}}{{else}}{{.Id}} (local build){{end}}')"
 
 log_step "Admin account and the application"
 jq -n --arg password "$admin_password" '{username: "admin", password: $password, api_key: "e2e-only-api-key"}' >"$work_dir/request.json"

@@ -16,6 +16,9 @@ type PublicKey struct {
 	Type   string
 	Scheme string
 	Public string
+	// RSTUF's worker loads the private key from this URI, so it has to be in
+	// root before root is signed. Empty for faynoSync.
+	OnlineKeyURI string
 }
 
 type Role struct {
@@ -39,7 +42,14 @@ type BootstrapInput struct {
 	Snapshot   Role
 	Targets    Role
 	Delegation Delegation
-	Now        time.Time
+	// RSTUF: timestamp, snapshot and targets list the same single key.
+	SharedOnlineKey bool
+	Now             time.Time
+}
+
+type BinsRole struct {
+	Count          int
+	ExpirationDays int
 }
 
 func (in BootstrapInput) validate() error {
@@ -57,10 +67,23 @@ func (in BootstrapInput) validate() error {
 			return err
 		}
 	}
+	return nil
+}
+
+func (in BootstrapInput) validateDelegation() error {
 	if in.Delegation.Name == "" {
 		return fmt.Errorf("delegation role name is empty")
 	}
 	return CheckThreshold(in.Delegation.Name, in.Delegation.Threshold, len(in.Delegation.Keys))
+}
+
+// RSTUF derives succinct hash bin names from the bit length, so anything but a
+// power of two would silently become fewer bins.
+func (b BinsRole) Validate() error {
+	if b.Count < 2 || b.Count > 16384 || b.Count&(b.Count-1) != 0 {
+		return fmt.Errorf("number of hash bins %d is invalid: must be a power of two from 2 to 16384", b.Count)
+	}
+	return CheckExpiration("bins", b.ExpirationDays)
 }
 
 // BuildBootstrapRoot returns the unsigned root document. Sign it, then pass the
@@ -77,15 +100,22 @@ func BuildBootstrapRoot(in BootstrapInput) (canonical.Doc, error) {
 	now = now.UTC()
 
 	keys := canonical.Doc{}
-	all := append([]PublicKey{}, in.Root.Keys...)
-	all = append(all, in.Timestamp.Keys...)
-	all = append(all, in.Snapshot.Keys...)
-	all = append(all, in.Targets.Keys...)
-	for _, k := range all {
+	for _, k := range in.Root.Keys {
 		if _, seen := keys[k.ID]; seen {
 			return nil, fmt.Errorf("key %s is used twice", k.ID)
 		}
 		keys[k.ID] = keyObject(k)
+	}
+	online := map[string]bool{}
+	for _, r := range []Role{in.Timestamp, in.Snapshot, in.Targets} {
+		for _, k := range r.Keys {
+			_, seen := keys[k.ID]
+			if seen && !(in.SharedOnlineKey && online[k.ID]) {
+				return nil, fmt.Errorf("key %s is used twice", k.ID)
+			}
+			keys[k.ID] = keyObject(k)
+			online[k.ID] = true
+		}
 	}
 
 	signed := canonical.Doc{
@@ -108,6 +138,9 @@ func BuildBootstrapRoot(in BootstrapInput) (canonical.Doc, error) {
 
 func BuildBootstrapPayload(in BootstrapInput, signedRoot canonical.Doc) (canonical.Doc, error) {
 	if err := in.validate(); err != nil {
+		return nil, err
+	}
+	if err := in.validateDelegation(); err != nil {
 		return nil, err
 	}
 
@@ -149,12 +182,44 @@ func BuildBootstrapPayload(in BootstrapInput, signedRoot canonical.Doc) (canonic
 	return payload, nil
 }
 
-func keyObject(k PublicKey) canonical.Doc {
+// BuildRSTUFBootstrapPayload is the body of RSTUF's POST /api/v1/bootstrap/.
+// Delegation is by hash bins, all signed by the online key, as RSTUF's own
+// ceremony sets it up by default.
+func BuildRSTUFBootstrapPayload(in BootstrapInput, bins BinsRole, signedRoot canonical.Doc) (canonical.Doc, error) {
+	if err := in.validate(); err != nil {
+		return nil, err
+	}
+	if err := bins.Validate(); err != nil {
+		return nil, err
+	}
+
 	return canonical.Doc{
+		"settings": canonical.Doc{
+			"roles": canonical.Doc{
+				"root":      canonical.Doc{"expiration": in.Root.ExpirationDays},
+				"timestamp": canonical.Doc{"expiration": in.Timestamp.ExpirationDays},
+				"snapshot":  canonical.Doc{"expiration": in.Snapshot.ExpirationDays},
+				"targets":   canonical.Doc{"expiration": in.Targets.ExpirationDays},
+				"bins": canonical.Doc{
+					"expiration":               bins.ExpirationDays,
+					"number_of_delegated_bins": bins.Count,
+				},
+			},
+		},
+		"metadata": canonical.Doc{"root": signedRoot},
+	}, nil
+}
+
+func keyObject(k PublicKey) canonical.Doc {
+	doc := canonical.Doc{
 		"keytype": k.Type,
 		"scheme":  k.Scheme,
 		"keyval":  canonical.Doc{"public": k.Public},
 	}
+	if k.OnlineKeyURI != "" {
+		doc["x-rstuf-online-key-uri"] = k.OnlineKeyURI
+	}
+	return doc
 }
 
 func roleObject(r Role) canonical.Doc {

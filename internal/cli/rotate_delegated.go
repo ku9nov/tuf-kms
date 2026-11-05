@@ -48,7 +48,10 @@ func runRotateDelegated(cmd *cobra.Command, role string, keyCount, threshold int
 	if err != nil {
 		return err
 	}
-	store, err := keystore.Load(cfg.Dir)
+	if cfg.IsRSTUF() {
+		return fmt.Errorf("RSTUF signs its hash bins with the online key, they have no keys of their own: use 'tuf-kms rotate online'")
+	}
+	store, err := loadStore(cfg)
 	if err != nil {
 		return err
 	}
@@ -154,14 +157,14 @@ func runRotateDelegated(cmd *cobra.Command, role string, keyCount, threshold int
 		if err != nil {
 			return err
 		}
-		signatures[fmt.Sprintf("targets-%d.json", i+1)] = doc
+		signatures[delegatedSignatureName("targets", i+1)] = doc
 	}
 	for i, k := range newKeys[:threshold] {
 		doc, err := apiSignature(role, k, newDelegated["signed"])
 		if err != nil {
 			return err
 		}
-		signatures[fmt.Sprintf("%s-%d.json", role, i+1)] = doc
+		signatures[delegatedSignatureName(role, i+1)] = doc
 	}
 
 	if err := resetOutputs(cfg); err != nil {
@@ -205,10 +208,10 @@ func runRotateDelegated(cmd *cobra.Command, role string, keyCount, threshold int
 		fmt.Fprintf(out, "  %s\n", p)
 	}
 	fmt.Fprintf(out, "  %s\n", onlineDir)
-	printOnlineKeyWarning(out, onlineDir)
+	printOnlineKeyWarning(out, onlineDir, cfg.ServerKeyDir(), cfg.ServerLabel())
 
 	fmt.Fprintln(out, "Next, in the dashboard:")
-	fmt.Fprintf(out, "  1. Copy %s/* into ONLINE_KEY_DIR on the server\n", onlineDir)
+	fmt.Fprintf(out, "  1. Copy %s/* into %s/ on the server\n", onlineDir, cfg.ServerKeyDir())
 	fmt.Fprintf(out, "  2. TUF -> Rotate delegated keys -> Stage metadata -> paste %s\n", requestPath)
 	for i, p := range written {
 		fmt.Fprintf(out, "  %d. Submit sign payload -> paste %s\n", i+3, p)
@@ -216,6 +219,17 @@ func runRotateDelegated(cmd *cobra.Command, role string, keyCount, threshold int
 	fmt.Fprintf(out, "  %d. Run 'tuf-kms fetch' once the dashboard reports signing complete\n", len(written)+3)
 	fmt.Fprintln(out, "\nThe new keys stay 'pending' until 'tuf-kms fetch' sees them live.")
 	return nil
+}
+
+// The server authorizes the delegated role's new keys only once the targets
+// metadata naming them is signed, so targets' signatures go first. Sorted by
+// name, as the steps print them and as a glob over out/signatures lists them,
+// "default" or "superRole" would otherwise come before "targets".
+func delegatedSignatureName(role string, i int) string {
+	if role == "targets" {
+		return fmt.Sprintf("1-targets-%d.json", i)
+	}
+	return fmt.Sprintf("2-%s-%d.json", role, i)
 }
 
 // The delegated panel posts the payload as it is, so it carries the role itself.

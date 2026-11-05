@@ -23,19 +23,25 @@ const (
 	RoleSnapshot  = "snapshot"
 	RoleTargets   = "targets"
 	RoleDelegated = "delegated"
+	// RSTUF signs timestamp, snapshot, targets and its delegations with this
+	// one key.
+	RoleOnline = "online"
 )
 
 type Entry struct {
 	KeyID string `json:"key_id"`
 	Role  string `json:"role"`
 	// Only set when Role is "delegated": the name of the delegated role.
-	DelegatedRole string    `json:"delegated_role,omitempty"`
-	KeyType       string    `json:"keytype"`
-	Scheme        string    `json:"scheme"`
-	Public        string    `json:"public"`
-	File          string    `json:"file"` // relative to the store directory
-	Status        string    `json:"status"`
-	CreatedAt     time.Time `json:"created_at"`
+	DelegatedRole string `json:"delegated_role,omitempty"`
+	KeyType       string `json:"keytype"`
+	Scheme        string `json:"scheme"`
+	Public        string `json:"public"`
+	File          string `json:"file"` // relative to the store directory
+	// Where the server signs with a key it holds outside ONLINE_KEY_DIR, e.g.
+	// awskms:<key id>. Such a key never has a File.
+	URI       string    `json:"uri,omitempty"`
+	Status    string    `json:"status"`
+	CreatedAt time.Time `json:"created_at"`
 }
 
 // Group is the unit a rotation replaces: a built-in role, or one delegated role.
@@ -47,6 +53,9 @@ func (e Entry) Group() string {
 }
 
 type Store struct {
+	// The server this keystore was bootstrapped for; empty means faynoSync,
+	// which predates the field.
+	Server     string         `json:"server,omitempty"`
 	Thresholds map[string]int `json:"thresholds"`
 	Keys       []Entry        `json:"keys"`
 
@@ -204,7 +213,7 @@ func (s *Store) Forget(keyID string) (string, bool) {
 
 func (s *Store) Sorted() []Entry {
 	out := append([]Entry(nil), s.Keys...)
-	rank := map[string]int{RoleRoot: 0, RoleTargets: 1, RoleSnapshot: 2, RoleTimestamp: 3, RoleDelegated: 4}
+	rank := map[string]int{RoleRoot: 0, RoleOnline: 1, RoleTargets: 2, RoleSnapshot: 3, RoleTimestamp: 4, RoleDelegated: 5}
 	sort.SliceStable(out, func(i, j int) bool {
 		if rank[out[i].Role] != rank[out[j].Role] {
 			return rank[out[i].Role] < rank[out[j].Role]

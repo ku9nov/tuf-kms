@@ -49,7 +49,7 @@ func runRenewRoot(cmd *cobra.Command, expirationDays int, trustDir string, assum
 	if err != nil {
 		return err
 	}
-	store, err := keystore.Load(cfg.Dir)
+	store, err := loadStore(cfg)
 	if err != nil {
 		return err
 	}
@@ -101,7 +101,7 @@ func runRenewRoot(cmd *cobra.Command, expirationDays int, trustDir string, assum
 		if err != nil {
 			return err
 		}
-		signatures[fmt.Sprintf("root-%d.json", i+1)] = canonical.Doc{"keyid": k.ID, "sig": sig}
+		signatures[fmt.Sprintf("root-%d.json", i+1)] = rootSignature(cfg, k.ID, sig)
 	}
 
 	if err := resetOutputs(cfg); err != nil {
@@ -122,7 +122,7 @@ func runRenewRoot(cmd *cobra.Command, expirationDays int, trustDir string, assum
 	}
 
 	metadataPath := filepath.Join(cfg.OutDir(), "root-metadata.json")
-	if err := canonical.WriteFile(metadataPath, next); err != nil {
+	if err := canonical.WriteFile(metadataPath, rootSubmission(cfg, next)); err != nil {
 		return err
 	}
 
@@ -134,6 +134,11 @@ func runRenewRoot(cmd *cobra.Command, expirationDays int, trustDir string, assum
 		fmt.Fprintf(out, "  %s\n", p)
 	}
 	fmt.Fprintln(out)
+	if cfg.IsRSTUF() {
+		printRSTUFRootSteps(out, cfg, metadataPath, written, "")
+		fmt.Fprintln(out, "\nNo key changed, so 'fetch' has nothing to promote: it only confirms the new root is live.")
+		return nil
+	}
 	fmt.Fprintln(out, "Next, in the dashboard:")
 	fmt.Fprintf(out, "  1. TUF -> Renew root -> Submit metadata -> paste %s\n", metadataPath)
 	step := 2

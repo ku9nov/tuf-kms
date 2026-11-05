@@ -40,7 +40,10 @@ func keysListCmd() *cobra.Command {
 					id = short(id)
 				}
 				file := e.File
-				if file == "" {
+				switch {
+				case file == "" && e.URI != "":
+					file = e.URI
+				case file == "":
 					file = "- (no private key)"
 				}
 				fmt.Fprintf(w, "%s\t%s\t%s\t%s\n", role, id, e.Status, file)

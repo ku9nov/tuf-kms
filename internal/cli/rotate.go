@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"math"
 	"os"
 	"path/filepath"
@@ -21,7 +23,7 @@ import (
 
 func rotateCmd() *cobra.Command {
 	cmd := &cobra.Command{Use: "rotate", Short: "Rotate keys and build the metadata to submit"}
-	cmd.AddCommand(rotateRootCmd(), rotateRoleCmd(), rotateDelegatedCmd())
+	cmd.AddCommand(rotateRootCmd(), rotateRoleCmd(), rotateOnlineCmd(), rotateDelegatedCmd())
 	return cmd
 }
 
@@ -34,6 +36,10 @@ type rotateFlags struct {
 	legacyExpires int
 	trustDir      string
 	assumeYes     bool
+
+	// rotate online only
+	onlineKeyURI    string
+	onlinePublicKey string
 }
 
 func (f *rotateFlags) bind(cmd *cobra.Command) {
@@ -177,14 +183,57 @@ func rotateRoleCmd() *cobra.Command {
 	return cmd
 }
 
+func rotateOnlineCmd() *cobra.Command {
+	var f rotateFlags
+
+	cmd := &cobra.Command{
+		Use:   "online",
+		Short: "Rotate RSTUF's online key (timestamp, snapshot, targets and hash bins)",
+		Long: "RSTUF signs every online role with one key, so it is replaced everywhere at\n" +
+			"once. Once the new root is live the worker re-signs all of them itself.",
+		Args: cobra.NoArgs,
+		RunE: func(cmd *cobra.Command, args []string) error {
+			return runRotate(cmd, keystore.RoleOnline, &f)
+		},
+	}
+	f.bind(cmd)
+	cmd.Flags().StringVar(&f.onlineKeyURI, "online-key-uri", "", "move the online key into a KMS, e.g. awskms:<key id>; left out, a key file is generated")
+	cmd.Flags().StringVar(&f.onlinePublicKey, "online-public-key", "", "PEM public key of --online-key-uri")
+	return cmd
+}
+
+// Each server has its own idea of what an online role is; the other server's
+// command would build a root it cannot sign with.
+func checkRotateRole(cfg *config.Config, role string) error {
+	switch {
+	case cfg.IsRSTUF() && role != keystore.RoleRoot && role != keystore.RoleOnline:
+		return fmt.Errorf("RSTUF signs timestamp, snapshot and targets with one online key: use 'tuf-kms rotate online'")
+	case !cfg.IsRSTUF() && role == keystore.RoleOnline:
+		return fmt.Errorf("faynoSync keeps separate keys per online role: use 'tuf-kms rotate role <timestamp|snapshot|targets>'")
+	}
+	return nil
+}
+
 func runRotate(cmd *cobra.Command, role string, f *rotateFlags) error {
 	cfg, err := config.Load(flagDir)
 	if err != nil {
 		return err
 	}
-	store, err := keystore.Load(cfg.Dir)
+	if err := checkRotateRole(cfg, role); err != nil {
+		return err
+	}
+	store, err := loadStore(cfg)
 	if err != nil {
 		return err
+	}
+	external, err := loadExternalOnlineKey(cfg, f.onlineKeyURI, f.onlinePublicKey)
+	if err != nil {
+		return err
+	}
+	if external != nil {
+		if e, ok := store.ByID(external.key.ID); ok && e.Status == keystore.StatusActive {
+			return fmt.Errorf("%s is already the active online key", short(external.key.ID))
+		}
 	}
 	snap, err := currentMetadata(cfg, f.trustDir)
 	if err != nil {
@@ -192,9 +241,14 @@ func runRotate(cmd *cobra.Command, role string, f *rotateFlags) error {
 	}
 
 	out := cmd.OutOrStdout()
-	current, err := currentRoleShape(snap, role)
+	current, err := currentRoleShape(snap, rootRoleOf(role))
 	if err != nil {
 		return err
+	}
+
+	// The worker signs with exactly one online key.
+	if role == keystore.RoleOnline && ((f.keyCount != 0 && f.keyCount != 1) || (f.threshold != 0 && f.threshold != 1)) {
+		return fmt.Errorf("RSTUF uses exactly one online key: --keys and --threshold can only be 1")
 	}
 
 	keyCount, threshold := f.keyCount, f.threshold
@@ -257,18 +311,31 @@ func runRotate(cmd *cobra.Command, role string, f *rotateFlags) error {
 		}
 	}
 
-	newKeys, err := generateRotationKeys(cfg, store, role, "", keyCount, pass)
-	if err != nil {
-		return err
+	var newKeys []*keys.Key
+	if external != nil {
+		store.Add(external.entry(keystore.StatusPending))
+	} else {
+		newKeys, err = generateRotationKeys(cfg, store, role, "", keyCount, pass)
+		if err != nil {
+			return err
+		}
 	}
 
-	next, err := metadata.BuildRoot(snap.Root, metadata.RootChange{
-		Role:           role,
+	change := metadata.RootChange{
+		Role:           rootRoleOf(role),
 		NewKeys:        publicKeysOf(newKeys),
 		Threshold:      threshold,
 		ExpirationDays: expirationDays,
 		KeepExpiry:     keepExpiry,
-	})
+	}
+	if role == keystore.RoleOnline {
+		change.NewKeys = rstufOnlineKeys(newKeys)
+		if external != nil {
+			change.NewKeys = []metadata.PublicKey{external.publicKey()}
+		}
+		change.AlsoRoles = []string{keystore.RoleSnapshot, keystore.RoleTargets}
+	}
+	next, err := metadata.BuildRoot(snap.Root, change)
 	if err != nil {
 		return err
 	}
@@ -288,7 +355,7 @@ func runRotate(cmd *cobra.Command, role string, f *rotateFlags) error {
 		if err != nil {
 			return err
 		}
-		signatures[fmt.Sprintf("root-old-%d.json", i+1)] = canonical.Doc{"keyid": k.ID, "sig": sig}
+		signatures[fmt.Sprintf("root-old-%d.json", i+1)] = rootSignature(cfg, k.ID, sig)
 	}
 	if role == keystore.RoleRoot {
 		for i, k := range newKeys[:threshold] {
@@ -296,7 +363,7 @@ func runRotate(cmd *cobra.Command, role string, f *rotateFlags) error {
 			if err != nil {
 				return err
 			}
-			signatures[fmt.Sprintf("root-new-%d.json", i+1)] = canonical.Doc{"keyid": k.ID, "sig": sig}
+			signatures[fmt.Sprintf("root-new-%d.json", i+1)] = rootSignature(cfg, k.ID, sig)
 		}
 	}
 
@@ -318,12 +385,12 @@ func runRotate(cmd *cobra.Command, role string, f *rotateFlags) error {
 	}
 
 	metadataPath := filepath.Join(cfg.OutDir(), "root-metadata.json")
-	if err := canonical.WriteFile(metadataPath, next); err != nil {
+	if err := canonical.WriteFile(metadataPath, rootSubmission(cfg, next)); err != nil {
 		return err
 	}
 
 	onlineDir := ""
-	if role != keystore.RoleRoot {
+	if role != keystore.RoleRoot && external == nil {
 		onlineDir, err = exportRotatedOnlineKeys(cfg, newKeys)
 		if err != nil {
 			return err
@@ -342,17 +409,23 @@ func runRotate(cmd *cobra.Command, role string, f *rotateFlags) error {
 	}
 	if onlineDir != "" {
 		fmt.Fprintf(out, "  %s\n", onlineDir)
-		printOnlineKeyWarning(out, onlineDir)
+		printOnlineKeyWarning(out, onlineDir, cfg.ServerKeyDir(), cfg.ServerLabel())
+	} else if external != nil {
+		printExternalKeyWarning(out, cfg, external.uri)
 	} else {
 		fmt.Fprintln(out)
 	}
 
-	printRootSubmitSteps(out, role, metadataPath, written, onlineDir)
+	if cfg.IsRSTUF() {
+		printRSTUFRootSteps(out, cfg, metadataPath, written, onlineDir)
+	} else {
+		printRootSubmitSteps(out, role, metadataPath, written, onlineDir, cfg.ServerKeyDir())
+	}
 	fmt.Fprintln(out, "\nThe new keys stay 'pending' until 'tuf-kms fetch' sees them live.")
 	return nil
 }
 
-func printRootSubmitSteps(out io.Writer, role, metadataPath string, signatures []string, onlineDir string) {
+func printRootSubmitSteps(out io.Writer, role, metadataPath string, signatures []string, onlineDir, serverDir string) {
 	panel := "Rotate root keys"
 	if role != keystore.RoleRoot {
 		panel = "Rotate role keys"
@@ -361,7 +434,7 @@ func printRootSubmitSteps(out io.Writer, role, metadataPath string, signatures [
 	fmt.Fprintln(out, "Next, in the dashboard:")
 	step := 1
 	if onlineDir != "" {
-		fmt.Fprintf(out, "  %d. Copy %s/* into ONLINE_KEY_DIR on the server\n", step, onlineDir)
+		fmt.Fprintf(out, "  %d. Copy %s/* into %s/ on the server\n", step, onlineDir, serverDir)
 		step++
 	}
 	fmt.Fprintf(out, "  %d. TUF -> %s -> Submit metadata -> paste %s\n", step, panel, metadataPath)
@@ -413,7 +486,7 @@ func currentMetadata(cfg *config.Config, trustDir string) (*trust.Snapshot, erro
 	if trustDir != "" {
 		return trust.LoadOffline(trustDir)
 	}
-	metadataURL, err := trust.MetadataURL(cfg.MetadataURL, cfg.Admin, cfg.App)
+	metadataURL, err := repoMetadataURL(cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -451,26 +524,32 @@ func generateRotationKeys(cfg *config.Config, store *keystore.Store, role, deleg
 	return out, nil
 }
 
+// A key whose file is gone (a lost disk, a lost USB stick) is skipped as long
+// as the others still reach the threshold: that is how a lost key gets rotated
+// out. Any other failure, a wrong passphrase above all, stops the run.
 func loadRootSigners(store *keystore.Store, entries []keystore.Entry, pass []byte, threshold int) ([]*keys.Key, error) {
-	var usable []keystore.Entry
+	out := make([]*keys.Key, 0, threshold)
 	for _, e := range entries {
+		if len(out) == threshold {
+			break
+		}
 		if e.File == "" {
 			fmt.Fprintf(os.Stderr, "warning: no private key for root %s, skipping it\n", short(e.KeyID))
 			continue
 		}
-		usable = append(usable, e)
-	}
-	if len(usable) < threshold {
-		return nil, fmt.Errorf("root threshold is %d but only %d root private key(s) are available locally", threshold, len(usable))
-	}
-
-	out := make([]*keys.Key, 0, threshold)
-	for _, e := range usable[:threshold] {
-		k, err := keys.Load(store.KeyPath(e), pass)
+		path := store.KeyPath(e)
+		if _, err := os.Stat(path); errors.Is(err, fs.ErrNotExist) {
+			fmt.Fprintf(os.Stderr, "warning: private key file of root %s is missing (%s), skipping it\n", short(e.KeyID), path)
+			continue
+		}
+		k, err := keys.Load(path, pass)
 		if err != nil {
 			return nil, err
 		}
 		out = append(out, k)
+	}
+	if len(out) < threshold {
+		return nil, fmt.Errorf("root threshold is %d but only %d root private key(s) are available locally", threshold, len(out))
 	}
 	return out, nil
 }

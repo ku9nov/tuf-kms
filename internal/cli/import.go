@@ -36,6 +36,9 @@ func runImport(cmd *cobra.Command, path string, force bool) error {
 	if err != nil {
 		return err
 	}
+	if cfg.IsRSTUF() {
+		return fmt.Errorf("import reads the faynoSync dashboard's Python key files and only applies to server %s", config.ServerFaynoSync)
+	}
 	if err := cfg.MakeDirs(); err != nil {
 		return err
 	}

@@ -15,7 +15,7 @@ var (
 func Execute() error {
 	root := &cobra.Command{
 		Use:           "tuf-kms",
-		Short:         "TUF key and metadata management for faynoSync",
+		Short:         "TUF key and metadata management for faynoSync and RSTUF",
 		SilenceUsage:  true,
 		SilenceErrors: true,
 		PersistentPreRun: func(cmd *cobra.Command, args []string) {

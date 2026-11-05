@@ -144,6 +144,12 @@ type docPart struct {
 func documentsToVerify(doc canonical.Doc) []docPart {
 	role, _ := canonical.String(doc, "role")
 	meta, err := canonical.Object(doc, "metadata")
+	if err == nil && role == "" {
+		// RSTUF's root update wraps root as {"metadata": {"root": ...}}.
+		if root, err := canonical.Object(meta, "root"); err == nil {
+			return []docPart{{role: "root", doc: root}}
+		}
+	}
 	if err == nil && role != "" {
 		var parts []docPart
 		for name, v := range meta {
@@ -207,10 +213,14 @@ func embeddedSignatures(doc canonical.Doc) []metadata.Signature {
 	return out
 }
 
-// A bootstrap payload wraps the first root under metadata.root and, unlike a
-// rotation request, names no role.
+// A bootstrap payload wraps the first root under metadata.root next to the
+// repository settings. RSTUF's root update wraps it the same way, but carries
+// no settings and has a predecessor to be checked against.
 func bootstrapRoot(doc canonical.Doc) (canonical.Doc, bool) {
 	if _, isRequest := doc["role"]; isRequest {
+		return nil, false
+	}
+	if _, err := canonical.Object(doc, "settings"); err != nil {
 		return nil, false
 	}
 	meta, err := canonical.Object(doc, "metadata")

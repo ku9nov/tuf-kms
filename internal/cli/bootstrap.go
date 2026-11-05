@@ -29,6 +29,12 @@ type bootstrapFlags struct {
 	rootKeys int
 	roleName string
 	force    bool
+
+	bins           int
+	binsExpiration int
+
+	onlineKeyURI    string
+	onlinePublicKey string
 }
 
 func (f *bootstrapFlags) validate(rootKeyCount int) error {
@@ -87,6 +93,10 @@ func bootstrapGenerateCmd() *cobra.Command {
 	fl.IntVar(&f.rootKeys, "root-keys", 0, "number of root keys (default: the threshold, minimum 2)")
 	fl.StringVar(&f.roleName, "role", "default", "name of the delegated role")
 	fl.BoolVar(&f.force, "force", false, "overwrite an existing keystore")
+	fl.IntVar(&f.bins, "bins", 256, "rstuf: number of hash bins, a power of two")
+	fl.IntVar(&f.binsExpiration, "bins-expiration", 1, "rstuf: hash bin expiration in days")
+	fl.StringVar(&f.onlineKeyURI, "online-key-uri", "", "rstuf: sign online roles with this KMS key instead of a generated file, e.g. awskms:<key id>")
+	fl.StringVar(&f.onlinePublicKey, "online-public-key", "", "rstuf: PEM public key of --online-key-uri")
 
 	return cmd
 }
@@ -110,6 +120,13 @@ func runBootstrapGenerate(cmd *cobra.Command, f *bootstrapFlags) error {
 		rootKeyCount = defaultRootKeys(f.rootThreshold)
 	}
 
+	if err := refuseForeignFlags(cmd, cfg); err != nil {
+		return err
+	}
+	if cfg.IsRSTUF() {
+		return runBootstrapGenerateRSTUF(cmd, cfg, f, rootKeyCount, storePath)
+	}
+
 	// Check everything before generating: a rejected run must not leave private
 	// key files behind.
 	if err := f.validate(rootKeyCount); err != nil {
@@ -122,6 +139,7 @@ func runBootstrapGenerate(cmd *cobra.Command, f *bootstrapFlags) error {
 	}
 
 	store := keystore.New(cfg.Dir)
+	store.Server = cfg.Server
 	store.Thresholds = map[string]int{
 		keystore.RoleRoot:                         f.rootThreshold,
 		keystore.RoleTargets:                      f.targetsThreshold,
@@ -215,9 +233,9 @@ func runBootstrapGenerate(cmd *cobra.Command, f *bootstrapFlags) error {
 	fmt.Fprintf(out, "  %s\n", storePath)
 	fmt.Fprintf(out, "  %s (root keys, encrypted)\n", cfg.RootKeysDir())
 	fmt.Fprintf(out, "  %s\n", onlineDir)
-	printOnlineKeyWarning(out, onlineDir)
+	printOnlineKeyWarning(out, onlineDir, cfg.ServerKeyDir(), cfg.ServerLabel())
 	fmt.Fprintln(out, "Next:")
-	fmt.Fprintf(out, "  1. Copy %s/* into ONLINE_KEY_DIR on the faynoSync server\n", onlineDir)
+	fmt.Fprintf(out, "  1. Copy %s/* into %s/ on the faynoSync server\n", onlineDir, cfg.ServerKeyDir())
 	fmt.Fprintf(out, "  2. Dashboard -> TUF -> Bootstrap -> Custom payload -> paste %s\n", payloadPath)
 	fmt.Fprintln(out, "  3. Keep keys/root and its passphrase offline; the server must never see them")
 
@@ -284,7 +302,8 @@ func exportOnlineKeys(cfg *config.Config, store *keystore.Store) (string, error)
 	}
 
 	for _, e := range store.Keys {
-		if e.Role == keystore.RoleRoot || e.Status == keystore.StatusRetired {
+		// A KMS key has no file to hand over.
+		if e.Role == keystore.RoleRoot || e.Status == keystore.StatusRetired || e.File == "" {
 			continue
 		}
 		if err := copyFile(store.KeyPath(e), filepath.Join(dst, e.KeyID)); err != nil {
@@ -313,11 +332,172 @@ func copyFile(src, dst string) error {
 	return nil
 }
 
-func printOnlineKeyWarning(w io.Writer, dir string) {
+func printOnlineKeyWarning(w io.Writer, dir, serverDir, server string) {
 	fmt.Fprintln(w)
-	fmt.Fprintln(w, "!! Copy "+dir+"/* into ONLINE_KEY_DIR on the faynoSync server")
+	fmt.Fprintln(w, "!! Copy "+dir+"/* into "+serverDir+"/ on the "+server)
 	fmt.Fprintln(w, "!! BEFORE submitting metadata, otherwise the server cannot sign.")
 	fmt.Fprintln(w)
+}
+
+// Flags of the other server's layout would be silently ignored, which reads as
+// if they had taken effect.
+func refuseForeignFlags(cmd *cobra.Command, cfg *config.Config) error {
+	foreign := []string{"bins", "bins-expiration", "online-key-uri", "online-public-key"}
+	if cfg.IsRSTUF() {
+		foreign = []string{"targets-threshold", "snapshot-threshold", "timestamp-threshold", "delegation-threshold", "role"}
+	}
+	for _, name := range foreign {
+		if cmd.Flags().Changed(name) {
+			return fmt.Errorf("--%s does not apply to server %s", name, cfg.Server)
+		}
+	}
+	return nil
+}
+
+// RSTUF signs timestamp, snapshot, targets and every hash bin with one online
+// key, which its worker finds through the x-rstuf-online-key-uri in root.
+func runBootstrapGenerateRSTUF(cmd *cobra.Command, cfg *config.Config, f *bootstrapFlags, rootKeyCount int, storePath string) error {
+	for _, r := range []struct {
+		name string
+		days int
+	}{
+		{"root", f.rootExpiration},
+		{"targets", f.targetsExpiration},
+		{"snapshot", f.snapshotExpiration},
+		{"timestamp", f.timestampExpiration},
+	} {
+		if err := metadata.CheckExpiration(r.name, r.days); err != nil {
+			return err
+		}
+	}
+	if err := metadata.CheckThreshold("root", f.rootThreshold, rootKeyCount); err != nil {
+		return err
+	}
+	// Checked before any key is generated, so a rejected run leaves no files.
+	bins := metadata.BinsRole{Count: f.bins, ExpirationDays: f.binsExpiration}
+	if err := bins.Validate(); err != nil {
+		return err
+	}
+	external, err := loadExternalOnlineKey(cfg, f.onlineKeyURI, f.onlinePublicKey)
+	if err != nil {
+		return err
+	}
+
+	pass, err := rootPassphrase("Passphrase for the new root keys", true)
+	if err != nil {
+		return err
+	}
+
+	store := keystore.New(cfg.Dir)
+	store.Server = cfg.Server
+	store.Thresholds = map[string]int{
+		keystore.RoleRoot:      f.rootThreshold,
+		keystore.RoleTargets:   1,
+		keystore.RoleSnapshot:  1,
+		keystore.RoleTimestamp: 1,
+	}
+	gen := &generator{cfg: cfg, store: store, passphrase: pass}
+
+	rootKeys, err := gen.make(keystore.RoleRoot, "", rootKeyCount)
+	if err != nil {
+		return err
+	}
+	var online []metadata.PublicKey
+	if external != nil {
+		store.Add(external.entry(keystore.StatusActive))
+		online = []metadata.PublicKey{external.publicKey()}
+	} else {
+		onlineKeys, err := gen.make(keystore.RoleOnline, "", 1)
+		if err != nil {
+			return err
+		}
+		online = rstufOnlineKeys(onlineKeys)
+	}
+
+	in := metadata.BootstrapInput{
+		Root:            metadata.Role{ExpirationDays: f.rootExpiration, Threshold: f.rootThreshold, Keys: publicKeys(rootKeys)},
+		Timestamp:       metadata.Role{ExpirationDays: f.timestampExpiration, Threshold: 1, Keys: online},
+		Snapshot:        metadata.Role{ExpirationDays: f.snapshotExpiration, Threshold: 1, Keys: online},
+		Targets:         metadata.Role{ExpirationDays: f.targetsExpiration, Threshold: 1, Keys: online},
+		SharedOnlineKey: true,
+	}
+	root, err := metadata.BuildBootstrapRoot(in)
+	if err != nil {
+		return err
+	}
+	signatures := make([]any, 0, f.rootThreshold)
+	for _, k := range rootKeys[:f.rootThreshold] {
+		sig, err := k.Sign(root["signed"])
+		if err != nil {
+			return err
+		}
+		signatures = append(signatures, canonical.Doc{"keyid": k.ID, "sig": sig})
+	}
+	root["signatures"] = signatures
+
+	payload, err := metadata.BuildRSTUFBootstrapPayload(in, bins, root)
+	if err != nil {
+		return err
+	}
+
+	payloadPath := filepath.Join(cfg.OutDir(), "bootstrap-payload.json")
+	if err := canonical.WriteFile(payloadPath, payload); err != nil {
+		return err
+	}
+	if err := canonical.WriteFile(filepath.Join(cfg.TrustDir(), "root.json"), root); err != nil {
+		return err
+	}
+	onlineDir, err := exportOnlineKeys(cfg, store)
+	if err != nil {
+		return err
+	}
+	if err := store.Save(); err != nil {
+		return err
+	}
+
+	out := cmd.OutOrStdout()
+	if external != nil {
+		fmt.Fprintf(out, "Generated keys: root %d (threshold %d); online key %s (timestamp, snapshot, targets, %d hash bins)\n",
+			len(rootKeys), f.rootThreshold, external.uri, f.bins)
+	} else {
+		fmt.Fprintf(out, "Generated keys: root %d (threshold %d), online 1 (timestamp, snapshot, targets, %d hash bins)\n",
+			len(rootKeys), f.rootThreshold, f.bins)
+	}
+	fmt.Fprintf(out, "Root metadata version 1, expires in %d days, signed by %d root key(s)\n", f.rootExpiration, f.rootThreshold)
+	fmt.Fprintln(out)
+	fmt.Fprintln(out, "Written:")
+	fmt.Fprintf(out, "  %s\n", payloadPath)
+	fmt.Fprintf(out, "  %s\n", filepath.Join(cfg.TrustDir(), "root.json"))
+	fmt.Fprintf(out, "  %s\n", storePath)
+	fmt.Fprintf(out, "  %s (root keys, encrypted)\n", cfg.RootKeysDir())
+	if external != nil {
+		printExternalKeyWarning(out, cfg, external.uri)
+	} else {
+		fmt.Fprintf(out, "  %s\n", onlineDir)
+		printOnlineKeyWarning(out, onlineDir, cfg.ServerKeyDir(), cfg.ServerLabel())
+	}
+	fmt.Fprintln(out, "Next:")
+	if external != nil {
+		fmt.Fprintf(out, "  1. Make sure the %s can sign with %s\n", cfg.ServerLabel(), external.uri)
+	} else {
+		fmt.Fprintf(out, "  1. Copy %s/* into ONLINE_KEY_DIR on the %s, file names unchanged\n", onlineDir, cfg.ServerLabel())
+	}
+	fmt.Fprintf(out, "  2. %s\n", rstufPost(cfg, "api/v1/bootstrap/", payloadPath))
+	fmt.Fprintf(out, "  3. Check the task with %s\n", rstufTaskHint(cfg))
+	fmt.Fprintln(out, "     until it reports \"Bootstrap finished\"")
+	fmt.Fprintln(out, "  4. Run 'tuf-kms fetch'")
+	fmt.Fprintln(out, "  5. Keep keys/root and its passphrase offline; the server must never see them")
+	return nil
+}
+
+// The worker resolves fn:<name> against ONLINE_KEY_DIR, and online keys are
+// exported under their key ID.
+func rstufOnlineKeys(ks []*keys.Key) []metadata.PublicKey {
+	out := publicKeys(ks)
+	for i := range out {
+		out[i].OnlineKeyURI = "fn:" + out[i].ID
+	}
+	return out
 }
 
 // Matches what the dashboard's generator did before tuf-kms replaced it: as many

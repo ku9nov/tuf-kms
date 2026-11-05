@@ -6,9 +6,11 @@ import (
 	"io"
 	"io/fs"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
 
+	"github.com/ku9nov/tuf-kms/internal/canonical"
 	"github.com/ku9nov/tuf-kms/internal/config"
 	"github.com/ku9nov/tuf-kms/internal/keystore"
 	"github.com/ku9nov/tuf-kms/internal/trust"
@@ -47,7 +49,7 @@ func runFetch(cmd *cobra.Command, trustDir string) error {
 			return err
 		}
 		var metadataURL string
-		metadataURL, err = trust.MetadataURL(cfg.MetadataURL, cfg.Admin, cfg.App)
+		metadataURL, err = repoMetadataURL(cfg)
 		if err != nil {
 			return err
 		}
@@ -89,6 +91,9 @@ func reconcile(cfg *config.Config, snap *trust.Snapshot, out io.Writer) error {
 			fmt.Fprintln(out, "\nNo keystore found, nothing to reconcile.")
 			return nil
 		}
+		return err
+	}
+	if err := checkStoreServer(cfg, store); err != nil {
 		return err
 	}
 
@@ -150,7 +155,7 @@ func reconcile(cfg *config.Config, snap *trust.Snapshot, out io.Writer) error {
 		for _, e := range retired {
 			fmt.Fprintf(out, "  %s %s -> retired\n", roleLabel(e), short(e.KeyID))
 		}
-		printServerCleanup(out, retired)
+		printServerCleanup(out, retired, cfg.ServerLabel())
 	}
 	if len(thresholdDrift) > 0 {
 		quiet = false
@@ -191,7 +196,7 @@ func reconcile(cfg *config.Config, snap *trust.Snapshot, out io.Writer) error {
 		}
 	}
 
-	if len(promoted) > 0 {
+	if len(promoted) > 0 || submittedRootIsLive(cfg, snap) {
 		clearSpentOutputs(cfg, out)
 	}
 	if quiet {
@@ -202,22 +207,62 @@ func reconcile(cfg *config.Config, snap *trust.Snapshot, out io.Writer) error {
 
 // The rotation told the operator to copy the new keys in; nothing ever told
 // them the replaced ones are still sitting there.
-func printServerCleanup(out io.Writer, retired []keystore.Entry) {
-	var online []keystore.Entry
+func printServerCleanup(out io.Writer, retired []keystore.Entry, server string) {
+	var online, kms []keystore.Entry
 	for _, e := range retired {
-		if e.Role != keystore.RoleRoot {
+		switch {
+		case e.Role == keystore.RoleRoot:
+		case e.URI != "":
+			kms = append(kms, e)
+		default:
 			online = append(online, e)
 		}
 	}
-	if len(online) == 0 {
-		return
-	}
 
-	fmt.Fprintln(out, "\n!! Delete these from ONLINE_KEY_DIR on the faynoSync server,")
-	fmt.Fprintln(out, "!! the repository no longer trusts them:")
-	for _, e := range online {
-		fmt.Fprintf(out, "  %s\n", e.KeyID)
+	if len(online) > 0 {
+		fmt.Fprintln(out, "\n!! Delete these from ONLINE_KEY_DIR on the "+server+",")
+		fmt.Fprintln(out, "!! the repository no longer trusts them:")
+		for _, e := range online {
+			fmt.Fprintf(out, "  %s\n", e.KeyID)
+		}
 	}
+	// A retired KMS key still signs for anyone allowed to use it.
+	if len(kms) > 0 {
+		fmt.Fprintln(out, "\n!! Disable these keys in their KMS (or schedule deletion),")
+		fmt.Fprintln(out, "!! the repository no longer trusts them:")
+		for _, e := range kms {
+			fmt.Fprintf(out, "  %s\n", e.URI)
+		}
+	}
+}
+
+// A renewal or a bootstrap changes no key, so nothing gets promoted; the root
+// it carried being served is the only sign that out/ is spent.
+func submittedRootIsLive(cfg *config.Config, snap *trust.Snapshot) bool {
+	live, err := snap.Version("root")
+	if err != nil {
+		return false
+	}
+	for _, name := range []string{"root-metadata.json", "bootstrap-payload.json"} {
+		doc, err := canonical.DecodeFile(filepath.Join(cfg.OutDir(), name))
+		if err != nil {
+			continue
+		}
+		root := doc
+		if meta, err := canonical.Object(doc, "metadata"); err == nil {
+			if inner, err := canonical.Object(meta, "root"); err == nil {
+				root = inner
+			}
+		}
+		signed, err := canonical.Object(root, "signed")
+		if err != nil {
+			continue
+		}
+		if version, err := canonical.Int(signed, "version"); err == nil && version <= live {
+			return true
+		}
+	}
+	return false
 }
 
 // Once the repository serves the new keys the submission is done, so what is

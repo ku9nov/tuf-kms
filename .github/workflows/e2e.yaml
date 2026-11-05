@@ -1,0 +1,46 @@
+name: e2e
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+    inputs:
+      faynosync_image:
+        description: faynoSync image to test against
+        default: ku9nov/faynosync:v2.9.0
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  rstuf:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      KEEP: 1
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - run: e2e/rstuf/run.sh
+      - if: failure()
+        run: docker compose -f e2e/rstuf/compose.yml logs --no-color
+
+  # Pinned: latest moves on its own and would break CI without a tuf-kms change.
+  faynosync:
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      KEEP: 1
+      FAYNOSYNC_IMAGE: ${{ inputs.faynosync_image || 'ku9nov/faynosync:v2.9.0' }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: stable
+      - run: e2e/faynosync/run.sh
+      - if: failure()
+        run: docker compose -f e2e/faynosync/compose.yml logs --no-color

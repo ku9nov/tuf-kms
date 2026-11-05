@@ -213,3 +213,54 @@ func TestFetchIsQuietWhenNothingDrifted(t *testing.T) {
 		t.Fatalf("a clean keystore was reported as drifted:\n%s", got)
 	}
 }
+
+// A renewal or a bootstrap promotes no key, so out/ used to keep the spent
+// submission: 'verify' then failed on it, and bootstrap left a copy of the
+// private online keys behind.
+func TestFetchClearsOutputsOnceTheirRootIsLive(t *testing.T) {
+	root := func(version int) canonical.Doc {
+		return canonical.Doc{"signatures": []any{}, "signed": canonical.Doc{"_type": "root", "version": version}}
+	}
+	cases := []struct {
+		name    string
+		file    string
+		doc     canonical.Doc
+		cleared bool
+	}{
+		{"faynoSync renewal", "root-metadata.json", root(4), true},
+		{"RSTUF renewal", "root-metadata.json", canonical.Doc{"metadata": canonical.Doc{"root": root(4)}}, true},
+		{"bootstrap", "bootstrap-payload.json", canonical.Doc{"settings": canonical.Doc{}, "metadata": canonical.Doc{"root": root(1)}}, true},
+		{"not submitted yet", "root-metadata.json", root(5), false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			outDir := filepath.Join(dir, "out")
+			if err := os.MkdirAll(filepath.Join(outDir, "online-keys"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(outDir, "online-keys", "ts1"), []byte("x"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := canonical.WriteFile(filepath.Join(outDir, tc.file), tc.doc); err != nil {
+				t.Fatal(err)
+			}
+			storeOnDisk(t, dir, map[string]int{"root": 1, "timestamp": 1, "delegated:superRole": 2},
+				keystore.Entry{KeyID: "r1", Role: keystore.RoleRoot, Status: keystore.StatusActive},
+				keystore.Entry{KeyID: "ts1", Role: keystore.RoleTimestamp, Status: keystore.StatusActive},
+				keystore.Entry{KeyID: "d1", Role: keystore.RoleDelegated, DelegatedRole: "superRole", Status: keystore.StatusActive},
+			)
+
+			got := reconcileOutput(t, dir, liveSnapshot([]string{"ts1"}, 1, []string{"d1"}))
+
+			_, err := os.Stat(filepath.Join(outDir, tc.file))
+			if gone := os.IsNotExist(err); gone != tc.cleared {
+				t.Fatalf("%s removed=%v, want %v:\n%s", tc.file, gone, tc.cleared, got)
+			}
+			_, err = os.Stat(filepath.Join(outDir, "online-keys"))
+			if gone := os.IsNotExist(err); gone != tc.cleared {
+				t.Fatalf("out/online-keys removed=%v, want %v", gone, tc.cleared)
+			}
+		})
+	}
+}

@@ -12,7 +12,10 @@ import (
 // Role "root" rotates the root keys themselves; any other role leaves the root
 // role untouched.
 type RootChange struct {
-	Role           string
+	Role string
+	// Roles that take the same new keys as Role, replacing theirs: RSTUF's
+	// single online key covers timestamp, snapshot and targets at once.
+	AlsoRoles      []string
 	NewKeys        []PublicKey
 	Threshold      int
 	ExpirationDays int
@@ -67,9 +70,14 @@ func BuildRoot(current canonical.Doc, ch RootChange) (canonical.Doc, error) {
 	if err != nil {
 		return nil, fmt.Errorf("current root: %w", err)
 	}
-	target, err := canonical.Object(roles, ch.Role)
-	if err != nil {
-		return nil, fmt.Errorf("current root has no role %q: %w", ch.Role, err)
+	changed := append([]string{ch.Role}, ch.AlsoRoles...)
+	targets := make([]canonical.Doc, 0, len(changed))
+	for _, name := range changed {
+		target, err := canonical.Object(roles, name)
+		if err != nil {
+			return nil, fmt.Errorf("current root has no role %q: %w", name, err)
+		}
+		targets = append(targets, target)
 	}
 	rootRoleBefore, err := canonical.Encode(roles["root"])
 	if err != nil {
@@ -81,13 +89,14 @@ func BuildRoot(current canonical.Doc, ch RootChange) (canonical.Doc, error) {
 		return nil, fmt.Errorf("current root: %w", err)
 	}
 
-	oldIDs := stringList(target["keyids"])
-	usedElsewhere := keyIDsOfOtherRoles(roles, ch.Role)
-	for _, id := range oldIDs {
-		if usedElsewhere[id] {
-			continue
+	usedElsewhere := keyIDsOfOtherRoles(roles, changed)
+	for _, target := range targets {
+		for _, id := range stringList(target["keyids"]) {
+			if usedElsewhere[id] {
+				continue
+			}
+			delete(keyStore, id)
 		}
-		delete(keyStore, id)
 	}
 
 	newIDs := make([]any, 0, len(ch.NewKeys))
@@ -109,11 +118,13 @@ func BuildRoot(current canonical.Doc, ch RootChange) (canonical.Doc, error) {
 		newIDs = append(newIDs, k.ID)
 	}
 
-	target["keyids"] = newIDs
-	target["threshold"] = ch.Threshold
+	for _, target := range targets {
+		target["keyids"] = append([]any(nil), newIDs...)
+		target["threshold"] = ch.Threshold
+	}
 	dropOrphanKeys(keyStore, roles)
 
-	if ch.Role != "root" {
+	if !contains(changed, "root") {
 		after, err := canonical.Encode(roles["root"])
 		if err != nil {
 			return nil, err
@@ -198,10 +209,19 @@ func checkStillValid(signed canonical.Doc, now time.Time) error {
 	return nil
 }
 
-func keyIDsOfOtherRoles(roles canonical.Doc, skip string) map[string]bool {
+func contains(list []string, s string) bool {
+	for _, v := range list {
+		if v == s {
+			return true
+		}
+	}
+	return false
+}
+
+func keyIDsOfOtherRoles(roles canonical.Doc, skip []string) map[string]bool {
 	used := map[string]bool{}
 	for name, v := range roles {
-		if name == skip {
+		if contains(skip, name) {
 			continue
 		}
 		role, ok := v.(map[string]any)

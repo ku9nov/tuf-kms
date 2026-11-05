@@ -8,4 +8,5 @@ tuf-kms.yaml
 
 PLAN.md
 ROADMAP.md
-rstuf/
+rstuf-repo/
+/e2e/.work/

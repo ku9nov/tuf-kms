@@ -210,6 +210,40 @@ func Load(path string, passphrase []byte) (*Key, error) {
 	return newKey(signer, keyType, scheme)
 }
 
+// ParsePublicPEM describes a key whose private half lives elsewhere, e.g. in a
+// KMS, so it can be listed in root. The result cannot sign. Only what Scheme
+// names is accepted: a P-384 key would need a scheme tuf-kms does not write.
+func ParsePublicPEM(data []byte) (*Key, error) {
+	block, _ := pem.Decode(data)
+	if block == nil {
+		return nil, fmt.Errorf("not a PEM file")
+	}
+	pub, err := x509.ParsePKIXPublicKey(block.Bytes)
+	if err != nil {
+		return nil, fmt.Errorf("parse public key: %w", err)
+	}
+	if ec, ok := pub.(*ecdsa.PublicKey); ok && ec.Curve != elliptic.P256() {
+		return nil, fmt.Errorf("ecdsa curve %s is not supported, only P-256 (ecdsa-sha2-nistp256)", ec.Curve.Params().Name)
+	}
+	keyType, err := typeOf(pub)
+	if err != nil {
+		return nil, err
+	}
+	scheme, err := Scheme(keyType)
+	if err != nil {
+		return nil, err
+	}
+	public, err := publicValue(pub)
+	if err != nil {
+		return nil, err
+	}
+	id, err := KeyID(keyType, scheme, public)
+	if err != nil {
+		return nil, err
+	}
+	return &Key{ID: id, Type: keyType, Scheme: scheme, Public: public}, nil
+}
+
 func typeOf(pub crypto.PublicKey) (string, error) {
 	switch pub.(type) {
 	case ed25519.PublicKey:

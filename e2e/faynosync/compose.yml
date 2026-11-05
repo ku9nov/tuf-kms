@@ -108,8 +108,8 @@ services:
       - REPORTS_ENABLED=false
       - SLACK_ENABLE=false
     volumes:
-      # tuf-kms writes the online keys here, the server reads them
-      - ${E2E_WORK_DIR}/kms/keys/online:/online-keys:ro
+      # tuf-kms writes the online keys here; faynoSync 2.9.0+ reads only ONLINE_KEY_DIR/<admin>/<app>
+      - ${E2E_WORK_DIR}/kms/keys/online:/online-keys/admin/demo:ro
     ports:
       - "127.0.0.1:19000:9000"
     depends_on:
